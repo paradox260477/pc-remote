@@ -3,6 +3,9 @@
     <string name="app_name">PC Remote</string>
 
     <string name="loading">Загрузка…</string>
+    <string name="reconnecting_title">Переподключение…</string>
+    <string name="reconnecting_attempt">Попытка %1$d. ПК недоступен — повторяем с растущей паузой.</string>
+    <string name="reconnect_cancel">Остановить</string>
 
     <string name="connect_title">Подключение к ПК</string>
     <string name="connect_subtitle">Введите адрес сервера PC Remote.</string>

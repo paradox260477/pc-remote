@@ -40,6 +40,9 @@ class RemoteClient(
     private var socket: WebSocket? = null
     private var nextId: Long = 0
 
+    /** Reused between reconnects: building a pinned client is not free. */
+    private val pinnedClients = PinnedClientCache()
+
     /** Incremented on every connect/disconnect so stale callbacks are ignored. */
     @Volatile
     private var generation: Int = 0
@@ -75,7 +78,7 @@ class RemoteClient(
         }
 
         val client = httpClient ?: try {
-            pinnedHttpClient(config.fingerprint)
+            pinnedClients.get(config.fingerprint)
         } catch (_: IllegalArgumentException) {
             _state.value = ConnectionState.Failed(ConnectionFailure.MissingFingerprint)
             return

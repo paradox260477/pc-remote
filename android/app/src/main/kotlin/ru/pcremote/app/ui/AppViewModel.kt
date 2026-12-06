@@ -30,6 +30,7 @@ import ru.pcremote.app.net.MouseAction
 import ru.pcremote.app.net.MouseButton
 import ru.pcremote.app.net.PairingInfo
 import ru.pcremote.app.net.PowerAction
+import ru.pcremote.app.net.ReconnectBackoff
 import ru.pcremote.app.net.RemoteClient
 import ru.pcremote.app.net.ServerMessage
 import ru.pcremote.app.net.buildWebSocketUrl
@@ -49,7 +50,12 @@ data class UiState(
     val keepAwake: Boolean = false,
     /** The saved pairing is connecting right after launch, before any screen. */
     val autoStarting: Boolean = false,
+    /** Non-null while a saved pairing is retried automatically after a drop. */
+    val reconnecting: ReconnectState? = null,
 )
+
+/** Automatic retry of a persisted pairing: which attempt is in flight. */
+data class ReconnectState(val attempt: Int)
 
 enum class InputError {
     Host,
@@ -82,7 +88,17 @@ class AppViewModel(
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     private var deviceId: String? = null
+
     private var volumeJob: Job? = null
+
+    /** Connection a retry loop may reopen; `null` while pairing or after cancel. */
+    private var session: Session? = null
+    private var reconnectJob: Job? = null
+    private var reconnectAttempt = 0
+    private val backoff = ReconnectBackoff()
+
+    /** Everything a reconnect needs; the token comes from the saved pairing. */
+    private data class Session(val config: ConnectionConfig, val deviceId: String)
 
     init {
         viewModelScope.launch {
@@ -94,24 +110,34 @@ class AppViewModel(
             if (paired) {
                 // A paired phone reconnects by itself, so it lands straight on
                 // the control screen instead of the address/token form.
-                remote.connect(
-                    ConnectionConfig(
-                        host = saved.host,
-                        port = saved.port,
-                        token = saved.token,
-                        fingerprint = normalizeFingerprint(saved.fingerprint),
-                    ),
-                    id,
-                )
+                startSession(saved, id, auto = true)
             }
         }
         viewModelScope.launch {
-            remote.state.collect { state ->
-                _ui.update {
-                    it.copy(
-                        connection = state,
-                        autoStarting = it.autoStarting && state is ConnectionState.Connecting,
-                    )
+            remote.state.collect { connection ->
+                when (connection) {
+                    is ConnectionState.Connected -> {
+                        reconnectAttempt = 0
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                        _ui.update {
+                            it.copy(
+                                connection = connection,
+                                autoStarting = false,
+                                reconnecting = null,
+                            )
+                        }
+                    }
+
+                    is ConnectionState.Failed -> onFailure(connection)
+
+                    else -> _ui.update {
+                        it.copy(
+                            connection = connection,
+                            autoStarting = it.autoStarting &&
+                                connection is ConnectionState.Connecting,
+                        )
+                    }
                 }
             }
         }
@@ -154,15 +180,7 @@ class AppViewModel(
         viewModelScope.launch {
             settingsRepository.save(settings)
             val id = deviceId ?: settingsRepository.deviceId().also { deviceId = it }
-            remote.connect(
-                ConnectionConfig(
-                    host = settings.host,
-                    port = settings.port,
-                    token = settings.token,
-                    fingerprint = settings.fingerprint,
-                ),
-                id,
-            )
+            startSession(settings, id, auto = false)
         }
     }
 
@@ -178,6 +196,8 @@ class AppViewModel(
         }
 
         volumeJob?.cancel()
+        // A one-time code cannot be replayed, so pairing never retries itself.
+        stopSession()
         val settings = ConnectionSettings(
             host = info.host.trim(),
             port = info.port,
@@ -204,7 +224,76 @@ class AppViewModel(
 
     fun disconnect() {
         volumeJob?.cancel()
+        stopSession()
         remote.disconnect()
+    }
+
+    /** Stops the automatic reconnect and returns to the address form. */
+    fun cancelReconnect() {
+        stopSession()
+        remote.disconnect()
+    }
+
+    /** Opens a connection the retry loop may reopen, and reset its attempt count. */
+    private fun startSession(settings: ConnectionSettings, deviceId: String, auto: Boolean) {
+        val config = ConnectionConfig(
+            host = settings.host,
+            port = settings.port,
+            token = settings.token,
+            fingerprint = normalizeFingerprint(settings.fingerprint),
+        )
+        reconnectJob?.cancel()
+        reconnectJob = null
+        reconnectAttempt = 0
+        session = Session(config, deviceId)
+        _ui.update { it.copy(autoStarting = auto, reconnecting = null) }
+        remote.connect(config, deviceId)
+    }
+
+    /** Cancels any retry loop and forgets the connection it would reopen. */
+    private fun stopSession() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        session = null
+        reconnectAttempt = 0
+        _ui.update { it.copy(autoStarting = false, reconnecting = null) }
+    }
+
+    /**
+     * Decides what a failed connection means: a retry with a growing delay, or
+     * a visible error the user has to resolve.
+     */
+    private fun onFailure(connection: ConnectionState.Failed) {
+        val retry = session != null && backoff.shouldRetry(connection.reason)
+        if (retry) {
+            reconnectAttempt += 1
+        } else {
+            reconnectAttempt = 0
+        }
+        _ui.update {
+            it.copy(
+                connection = connection,
+                autoStarting = false,
+                reconnecting = if (retry) ReconnectState(reconnectAttempt) else null,
+            )
+        }
+        if (retry) {
+            scheduleReconnect()
+        }
+    }
+
+    /** Waits out the backoff delay, then reopens the saved pairing. */
+    private fun scheduleReconnect() {
+        val active = session ?: return
+        reconnectJob?.cancel()
+        val attempt = reconnectAttempt
+        reconnectJob = viewModelScope.launch {
+            delay(backoff.delayMs(attempt))
+            // A manual connect or a cancel during the wait replaces the session
+            // and must win over this pending retry.
+            if (session !== active) return@launch
+            remote.connect(active.config, active.deviceId)
+        }
     }
 
     /**
@@ -299,6 +388,18 @@ class AppViewModel(
             is ServerMessage.Paired -> {
                 val settings = _ui.value.settings.copy(token = message.token)
                 _ui.update { it.copy(settings = settings) }
+                // The token is now durable, so a dropped socket can be reopened.
+                deviceId?.let { id ->
+                    session = Session(
+                        ConnectionConfig(
+                            host = settings.host,
+                            port = settings.port,
+                            token = settings.token,
+                            fingerprint = normalizeFingerprint(settings.fingerprint),
+                        ),
+                        id,
+                    )
+                }
                 viewModelScope.launch { settingsRepository.save(settings) }
             }
 

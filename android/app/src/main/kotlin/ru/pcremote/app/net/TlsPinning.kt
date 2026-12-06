@@ -50,6 +50,32 @@ private class PinnedTrustManager(private val fingerprint: String) : X509TrustMan
 }
 
 /**
+ * Keeps one pinned [OkHttpClient] per fingerprint.
+ *
+ * Building a client creates an SSL context, a trust manager and thread pools;
+ * doing that on every reconnect leaks dispatchers and threads. Fingerprints
+ * change only when the phone is paired again, so a single cached entry is
+ * enough. Replacing it shuts the previous client down.
+ */
+internal class PinnedClientCache(
+    private val factory: (String) -> OkHttpClient = ::pinnedHttpClient,
+) {
+    private var entry: Pair<String, OkHttpClient>? = null
+
+    @Synchronized
+    fun get(fingerprint: String): OkHttpClient {
+        val normalized = normalizeFingerprint(fingerprint)
+        entry?.takeIf { it.first == normalized }?.let { return it.second }
+
+        entry?.second?.let { previous ->
+            previous.dispatcher.executorService.shutdown()
+            previous.connectionPool.evictAll()
+        }
+        return factory(normalized).also { entry = normalized to it }
+    }
+}
+
+/**
  * HTTP client that only accepts the server certificate pinned by [fingerprint].
  *
  * Hostname verification is disabled deliberately: the certificate is

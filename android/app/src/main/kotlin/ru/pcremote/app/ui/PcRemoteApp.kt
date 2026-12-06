@@ -14,6 +14,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,6 +34,7 @@ import ru.pcremote.app.net.ConnectionState
 @Composable
 fun PcRemoteApp(viewModel: AppViewModel) {
     val state by viewModel.ui.collectAsStateWithLifecycle()
+    val reconnecting = state.reconnecting
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -46,9 +48,19 @@ fun PcRemoteApp(viewModel: AppViewModel) {
         Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { innerPadding ->
             val contentModifier = Modifier.padding(innerPadding)
             when {
+                // A dropped pairing retries itself; the form stays hidden so
+                // the address and token are not re-typed for a blink of Wi-Fi.
+                !state.loaded -> LoadingScreen(contentModifier)
+
+                reconnecting != null -> ReconnectingScreen(
+                    attempt = reconnecting.attempt,
+                    modifier = contentModifier,
+                    onCancel = viewModel::cancelReconnect,
+                )
+
                 // With a saved pairing the app connects on its own, so the
                 // connect form must not flash before the control screen.
-                !state.loaded || state.autoStarting -> LoadingScreen(contentModifier)
+                state.autoStarting -> LoadingScreen(contentModifier)
 
                 state.connection is ConnectionState.Connected -> ControlScreen(
                     state = state,
@@ -73,6 +85,38 @@ fun PcRemoteApp(viewModel: AppViewModel) {
                     onConnect = viewModel::connect,
                     onPair = viewModel::pair,
                 )
+            }
+        }
+    }
+}
+
+/** Shown while a saved pairing is retried; the user can stop it at any time. */
+@Composable
+private fun ReconnectingScreen(
+    attempt: Int,
+    modifier: Modifier,
+    onCancel: () -> Unit,
+) {
+    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(
+            modifier = Modifier.padding(horizontal = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            CircularProgressIndicator()
+            Text(
+                text = stringResource(R.string.reconnecting_title),
+                style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = stringResource(R.string.reconnecting_attempt, attempt),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            TextButton(onClick = onCancel) {
+                Text(stringResource(R.string.reconnect_cancel))
             }
         }
     }
