@@ -1,0 +1,23 @@
+/target
+**/*.rs.bk
+
+# Android / Gradle
+/android/.gradle
+/android/build
+/android/app/build
+/android/local.properties
+/android/.idea
+*.iml
+*.hprof
+.cxx
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Runtime data
+*.pem
+*.log
+logs/
+devices.json
+config.toml

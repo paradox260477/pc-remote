@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows server
+    runs-on: windows-latest
+    env:
+      CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # Without the certificate secrets the archive stays unsigned.
+      - name: Sign (optional)
+        if: env.CERT_PFX_BASE64 != ''
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "cert.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_BASE64))
+          signtool sign /fd SHA256 /f $pfx /p $env:CERT_PASSWORD `
+            /tr http://timestamp.digicert.com /td SHA256 `
+            target\release\pc-remote-server.exe
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target\release\pc-remote-server.exe dist\
+          Copy-Item target\release\test-client.exe dist\
+          Copy-Item README.md dist\
+          Copy-Item docs -Destination dist\docs -Recurse
+          Compress-Archive -Path dist\* -DestinationPath "pc-remote-$tag-windows-x64.zip"
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          files: pc-remote-*-windows-x64.zip
+          generate_release_notes: true

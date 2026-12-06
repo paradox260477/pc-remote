@@ -1,0 +1,28 @@
+[package]
+name = "test-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CLI debug client for the PC Remote server"
+
+[[bin]]
+name = "test-client"
+path = "src/main.rs"
+
+[dependencies]
+protocol.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }

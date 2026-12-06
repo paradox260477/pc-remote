@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PC Remote</string>
+
+    <string name="loading">Loading…</string>
+
+    <string name="connect_title">Connect to PC</string>
+    <string name="connect_subtitle">Enter the PC Remote server address.</string>
+    <string name="host_label">PC address</string>
+    <string name="host_placeholder">192.168.1.10</string>
+    <string name="port_label">Port</string>
+    <string name="port_hint">default 47800</string>
+    <string name="token_label">Token</string>
+    <string name="connect_button">Connect</string>
+    <string name="connecting">Connecting…</string>
+    <string name="host_hint">Scan the QR code shown by the PC server, or enter the address of a paired PC.</string>
+    <string name="fingerprint_hint">Certificate pinned: %1$s…</string>
+
+    <string name="scan_button">Scan QR code</string>
+    <string name="scan_title">Pair with PC</string>
+    <string name="scan_hint">Point the camera at the QR code shown by the PC server.</string>
+    <string name="scan_permission">Camera permission is required to scan the QR code.</string>
+    <string name="discover_button">Find PC on the network</string>
+    <string name="discover_title">PCs on the network</string>
+    <string name="discover_searching">Searching for PC Remote servers…</string>
+    <string name="close">Close</string>
+
+    <string name="control_title_fallback">PC</string>
+    <string name="tab_controls">Controls</string>
+    <string name="tab_touchpad">Touchpad</string>
+    <string name="refresh">Refresh</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="volume_title">Volume</string>
+    <string name="volume_percent">%1$d%%</string>
+    <string name="mute">Mute</string>
+    <string name="unmute">Unmute</string>
+    <string name="muted_state">Sound is muted</string>
+    <string name="power_title">Power</string>
+    <string name="power_display_off">Turn off display</string>
+    <string name="power_sleep">Sleep</string>
+    <string name="power_shutdown">Shut down</string>
+    <string name="power_lock">Lock the PC</string>
+    <string name="power_reboot">Restart the PC</string>
+    <string name="media_title">Media and sleep</string>
+    <string name="media_prev">Prev</string>
+    <string name="media_play_pause">Play</string>
+    <string name="media_next">Next</string>
+    <string name="media_stop">Stop</string>
+    <string name="keep_awake">Keep the PC awake</string>
+    <string name="keep_awake_hint">While on, the PC will not sleep or turn the display off.</string>
+    <string name="clipboard_title">Clipboard</string>
+    <string name="clipboard_send">Send the phone clipboard text</string>
+    <string name="clipboard_get">Get text from the PC</string>
+    <string name="clipboard_copy">Copy to the phone</string>
+    <string name="clipboard_empty">The PC clipboard holds no text.</string>
+    <string name="power_confirm_title">Confirm action</string>
+    <string name="power_confirm_message">Perform “%1$s”?</string>
+    <string name="confirm">Confirm</string>
+    <string name="cancel">Cancel</string>
+    <string name="power_hint">Sleep, restart and shutdown require confirmation.</string>
+
+    <string name="touchpad_help">One finger moves the pointer\nTap clicks\nHold and drag to drag\nTwo fingers scroll\nTwo-finger tap right-clicks</string>
+    <string name="mouse_left">LMB</string>
+    <string name="mouse_right">RMB</string>
+    <string name="mouse_middle">MMB</string>
+
+    <string name="error_invalid_host">Enter the PC address.</string>
+    <string name="error_invalid_port">Port must be between 1 and 65535.</string>
+    <string name="error_invalid_token">Enter the access token.</string>
+    <string name="error_network">Could not connect. Check the address and network.</string>
+    <string name="error_unauthorized">Invalid token.</string>
+    <string name="error_pairing_rejected">Pairing code is invalid or expired. Start the server with --pair and scan a fresh QR code.</string>
+    <string name="error_unsupported_version">Unsupported protocol version.</string>
+    <string name="error_rate_limited">Too many attempts. Wait a moment.</string>
+    <string name="error_too_many_sessions">Session limit reached.</string>
+    <string name="error_message_too_large">Message is too large.</string>
+    <string name="error_closed">The connection was closed.</string>
+    <string name="error_invalid_address">Invalid address: %1$s</string>
+    <string name="error_protocol">Protocol error: %1$s</string>
+    <string name="error_server_message">Server error: %1$s (%2$s)</string>
+    <string name="error_not_connected">Not connected to the PC.</string>
+    <string name="error_invalid_qr">This is not a valid pairing QR code.</string>
+    <string name="error_missing_fingerprint">Scan the pairing QR code from the PC first.</string>
+    <string name="error_certificate">The PC certificate does not match the pairing QR. Connect to the right PC.</string>
+</resources>

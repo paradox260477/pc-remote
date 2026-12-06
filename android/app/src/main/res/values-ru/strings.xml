@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PC Remote</string>
+
+    <string name="loading">Загрузка…</string>
+
+    <string name="connect_title">Подключение к ПК</string>
+    <string name="connect_subtitle">Введите адрес сервера PC Remote.</string>
+    <string name="host_label">Адрес ПК</string>
+    <string name="host_placeholder">192.168.1.10</string>
+    <string name="port_label">Порт</string>
+    <string name="port_hint">по умолчанию 47800</string>
+    <string name="token_label">Токен</string>
+    <string name="connect_button">Подключиться</string>
+    <string name="connecting">Подключение…</string>
+    <string name="host_hint">Отсканируйте QR-код на сервере ПК или укажите адрес уже сопряжённого ПК.</string>
+    <string name="fingerprint_hint">Сертификат закреплён: %1$s…</string>
+
+    <string name="scan_button">Сканировать QR-код</string>
+    <string name="scan_title">Сопряжение с ПК</string>
+    <string name="scan_hint">Наведите камеру на QR-код, показанный сервером ПК.</string>
+    <string name="scan_permission">Для сканирования QR-кода нужен доступ к камере.</string>
+    <string name="discover_button">Найти ПК в сети</string>
+    <string name="discover_title">ПК в сети</string>
+    <string name="discover_searching">Ищем серверы PC Remote…</string>
+    <string name="close">Закрыть</string>
+
+    <string name="control_title_fallback">ПК</string>
+    <string name="tab_controls">Управление</string>
+    <string name="tab_touchpad">Тачпад</string>
+    <string name="refresh">Обновить</string>
+    <string name="disconnect">Отключиться</string>
+    <string name="volume_title">Громкость</string>
+    <string name="volume_percent">%1$d%%</string>
+    <string name="mute">Выключить звук</string>
+    <string name="unmute">Включить звук</string>
+    <string name="muted_state">Звук выключен</string>
+    <string name="power_title">Питание</string>
+    <string name="power_display_off">Выключить экран</string>
+    <string name="power_sleep">Спящий режим</string>
+    <string name="power_shutdown">Выключить ПК</string>
+    <string name="power_lock">Заблокировать ПК</string>
+    <string name="power_reboot">Перезагрузить ПК</string>
+    <string name="media_title">Медиа и сон</string>
+    <string name="media_prev">Пред.</string>
+    <string name="media_play_pause">Пауза</string>
+    <string name="media_next">След.</string>
+    <string name="media_stop">Стоп</string>
+    <string name="keep_awake">Не давать ПК уснуть</string>
+    <string name="keep_awake_hint">Пока включено, ПК не уходит в сон и не гасит экран.</string>
+    <string name="clipboard_title">Буфер обмена</string>
+    <string name="clipboard_send">Отправить текст из буфера телефона</string>
+    <string name="clipboard_get">Получить текст с ПК</string>
+    <string name="clipboard_copy">Скопировать в телефон</string>
+    <string name="clipboard_empty">В буфере обмена ПК нет текста.</string>
+    <string name="power_confirm_title">Подтвердите действие</string>
+    <string name="power_confirm_message">Выполнить «%1$s»?</string>
+    <string name="confirm">Выполнить</string>
+    <string name="cancel">Отмена</string>
+    <string name="power_hint">Спящий режим, перезагрузка и выключение требуют подтверждения.</string>
+
+    <string name="touchpad_help">Один палец — курсор\nКороткое касание — клик\nЗажать и вести — перетаскивание\nДва пальца — прокрутка\nКасание двумя пальцами — правый клик</string>
+    <string name="mouse_left">ЛКМ</string>
+    <string name="mouse_right">ПКМ</string>
+    <string name="mouse_middle">СКМ</string>
+
+    <string name="error_invalid_host">Укажите адрес ПК.</string>
+    <string name="error_invalid_port">Порт должен быть от 1 до 65535.</string>
+    <string name="error_invalid_token">Введите токен доступа.</string>
+    <string name="error_network">Не удалось подключиться. Проверьте адрес и сеть.</string>
+    <string name="error_unauthorized">Неверный токен.</string>
+    <string name="error_pairing_rejected">Код сопряжения неверный или истёк. Запустите сервер с --pair и отсканируйте свежий QR-код.</string>
+    <string name="error_unsupported_version">Версия протокола не поддерживается.</string>
+    <string name="error_rate_limited">Слишком много попыток. Подождите немного.</string>
+    <string name="error_too_many_sessions">Достигнут лимит подключённых устройств.</string>
+    <string name="error_message_too_large">Слишком большое сообщение.</string>
+    <string name="error_closed">Соединение закрыто.</string>
+    <string name="error_invalid_address">Некорректный адрес: %1$s</string>
+    <string name="error_protocol">Ошибка протокола: %1$s</string>
+    <string name="error_server_message">Ошибка сервера: %1$s (%2$s)</string>
+    <string name="error_not_connected">Нет соединения с ПК.</string>
+    <string name="error_invalid_qr">Это не QR-код сопряжения.</string>
+    <string name="error_missing_fingerprint">Сначала отсканируйте QR-код сопряжения с ПК.</string>
+    <string name="error_certificate">Сертификат ПК не совпадает с QR-кодом. Подключитесь к нужному ПК.</string>
+</resources>

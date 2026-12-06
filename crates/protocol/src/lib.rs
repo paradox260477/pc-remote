@@ -1,0 +1,743 @@
+//! PC Remote wire protocol, v1.
+//!
+//! Transport: WebSocket over TLS, text frames, UTF-8 JSON objects.
+//! Every message carries a `t` tag (snake_case). Commands may carry an
+//! optional `id`; when present the server replies with `ack` or `error`
+//! carrying the same `id`.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// Protocol version carried by `hello`/`pair`/`welcome`.
+pub const PROTOCOL_VERSION: u8 = 1;
+
+/// Maximum size of a single text message, bytes.
+pub const MAX_MESSAGE_SIZE: usize = 4096;
+
+/// Default listening port.
+pub const DEFAULT_PORT: u16 = 47800;
+
+/// Maximum absolute mouse delta accepted from a client.
+pub const MAX_MOUSE_DELTA: i32 = 2000;
+
+/// Maximum length of a device name, characters.
+pub const MAX_DEVICE_NAME_LEN: usize = 64;
+
+/// Maximum length of a clipboard payload, characters. Keeps a `clipboard_set`
+/// frame well below [`MAX_MESSAGE_SIZE`] even for multi-byte text.
+pub const MAX_CLIPBOARD_LEN: usize = 1500;
+
+/// WebSocket close code: message too big (RFC 6455).
+pub const CLOSE_TOO_BIG: u16 = 1009;
+/// WebSocket close code: unsupported protocol version.
+pub const CLOSE_UNSUPPORTED_VERSION: u16 = 4400;
+/// WebSocket close code: authentication failed.
+pub const CLOSE_UNAUTHORIZED: u16 = 4401;
+/// WebSocket close code: authentication rate limit hit.
+pub const CLOSE_RATE_LIMITED: u16 = 4429;
+/// WebSocket close code: too many concurrent sessions.
+pub const CLOSE_OVERLOADED: u16 = 4503;
+
+/// Time allowed between opening the socket and sending `hello`/`pair`.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Lifetime of a pairing window / one-time code.
+pub const PAIRING_WINDOW: Duration = Duration::from_secs(120);
+/// Debounce for outbound `state` messages.
+pub const STATE_DEBOUNCE: Duration = Duration::from_millis(50);
+/// Server WebSocket ping interval.
+pub const PING_INTERVAL: Duration = Duration::from_secs(10);
+/// Close the connection when no pong arrives within this window.
+pub const PONG_TIMEOUT: Duration = Duration::from_secs(25);
+/// Ignore mouse input for this long after `display_off`.
+pub const DISPLAY_OFF_MOUSE_IGNORE: Duration = Duration::from_millis(1500);
+/// Delay before replying to a failed authentication attempt.
+pub const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(300);
+/// Maximum concurrent sessions.
+pub const MAX_SESSIONS: usize = 4;
+
+/// A command sent by the Android client.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Hello {
+        ver: u8,
+        device_id: String,
+        token: String,
+    },
+    Pair {
+        ver: u8,
+        device_id: String,
+        device_name: String,
+        code: String,
+    },
+    VolumeSet {
+        value: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+    VolumeMute {
+        on: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+    Power {
+        action: PowerAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+    MouseMove {
+        dx: i16,
+        dy: i16,
+    },
+    MouseButton {
+        btn: Button,
+        act: Action,
+    },
+    MouseScroll {
+        dx: i16,
+        dy: i16,
+    },
+    GetState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+    /// Reads the PC clipboard as plain text.
+    ClipboardGet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+    /// Replaces the PC clipboard with plain text.
+    ClipboardSet {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+    /// Media transport key on the PC.
+    MediaKey {
+        key: MediaKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+    /// Stops (`on: true`) or resumes the PC sleep/display timers.
+    KeepAwake {
+        on: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+}
+
+impl ClientMsg {
+    /// Whether the message may be processed before authentication.
+    pub fn is_preauth_allowed(&self) -> bool {
+        matches!(self, ClientMsg::Hello { .. } | ClientMsg::Pair { .. })
+    }
+
+    /// Whether the message is a high-rate mouse event that is never acked.
+    pub fn is_mouse(&self) -> bool {
+        matches!(
+            self,
+            ClientMsg::MouseMove { .. } | ClientMsg::MouseScroll { .. }
+        )
+    }
+
+    /// Validates protocol version and field ranges.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            ClientMsg::Hello { ver, .. } | ClientMsg::Pair { ver, .. } => {
+                if *ver != PROTOCOL_VERSION {
+                    return Err(ValidationError::UnsupportedVersion(*ver));
+                }
+            }
+            _ => {}
+        }
+
+        match self {
+            ClientMsg::Pair { device_name, .. } => {
+                if device_name.is_empty() || device_name.chars().count() > MAX_DEVICE_NAME_LEN {
+                    return Err(ValidationError::InvalidDeviceName);
+                }
+            }
+            ClientMsg::VolumeSet { value, .. } => {
+                if *value > 100 {
+                    return Err(ValidationError::VolumeOutOfRange(*value));
+                }
+            }
+            ClientMsg::MouseMove { dx, dy } | ClientMsg::MouseScroll { dx, dy } => {
+                if i32::from(*dx).abs() > MAX_MOUSE_DELTA || i32::from(*dy).abs() > MAX_MOUSE_DELTA
+                {
+                    return Err(ValidationError::MouseDeltaOutOfRange);
+                }
+            }
+            ClientMsg::ClipboardSet { text, .. } => {
+                if text.chars().count() > MAX_CLIPBOARD_LEN {
+                    return Err(ValidationError::ClipboardTooLong);
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+}
+
+/// A message sent by the server.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Welcome {
+        ver: u8,
+        server_name: String,
+        os: String,
+    },
+    Paired {
+        token: String,
+    },
+    State {
+        volume: u8,
+        muted: bool,
+    },
+    /// Reply to `clipboard_get`; `text` is empty when the clipboard holds no
+    /// plain text.
+    Clipboard {
+        text: String,
+    },
+    Ack {
+        id: u32,
+    },
+    Error {
+        code: ErrorCode,
+        msg: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+}
+
+impl ServerMsg {
+    /// Builds an `error` message.
+    pub fn error(code: ErrorCode, msg: impl Into<String>, id: Option<u32>) -> Self {
+        ServerMsg::Error {
+            code,
+            msg: msg.into(),
+            id,
+        }
+    }
+
+    /// Serializes the message to a compact JSON string.
+    pub fn to_json(&self) -> String {
+        // Serialization of these types cannot fail: no maps with non-string
+        // keys, no non-finite numbers.
+        serde_json::to_string(self).expect("protocol message serialization is infallible")
+    }
+}
+
+/// Power actions supported by `power`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    Shutdown,
+    Sleep,
+    DisplayOff,
+    Lock,
+    Reboot,
+}
+
+/// Media transport keys supported by `media_key`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKey {
+    PlayPause,
+    Next,
+    Prev,
+    Stop,
+}
+
+/// Mouse button identifiers.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Mouse button transition.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Click,
+    Down,
+    Up,
+}
+
+/// Protocol error codes.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    UnsupportedVersion,
+    Unauthorized,
+    RateLimited,
+    PlatformError,
+    NotSupported,
+    Internal,
+}
+
+impl ErrorCode {
+    /// Stable wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::BadRequest => "bad_request",
+            ErrorCode::UnsupportedVersion => "unsupported_version",
+            ErrorCode::Unauthorized => "unauthorized",
+            ErrorCode::RateLimited => "rate_limited",
+            ErrorCode::PlatformError => "platform_error",
+            ErrorCode::NotSupported => "not_supported",
+            ErrorCode::Internal => "internal",
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Errors produced while parsing an untrusted client message.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParseError {
+    #[error("invalid JSON: {0}")]
+    InvalidJson(String),
+    #[error("unknown message type: {0}")]
+    UnknownType(String),
+}
+
+/// Parses a client message, distinguishing bad JSON from an unknown `t`.
+pub fn parse_client_msg(text: &str) -> Result<ClientMsg, ParseError> {
+    #[derive(Deserialize)]
+    struct TagOnly {
+        t: String,
+    }
+
+    let tag: TagOnly =
+        serde_json::from_str(text).map_err(|e| ParseError::InvalidJson(e.to_string()))?;
+
+    match tag.t.as_str() {
+        "hello" => from_str(text),
+        "pair" => from_str(text),
+        "volume_set" => from_str(text),
+        "volume_mute" => from_str(text),
+        "power" => from_str(text),
+        "mouse_move" => from_str(text),
+        "mouse_button" => from_str(text),
+        "mouse_scroll" => from_str(text),
+        "get_state" => from_str(text),
+        "clipboard_get" => from_str(text),
+        "clipboard_set" => from_str(text),
+        "media_key" => from_str(text),
+        "keep_awake" => from_str(text),
+        other => Err(ParseError::UnknownType(other.to_owned())),
+    }
+}
+
+fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
+    serde_json::from_str(text).map_err(|e| ParseError::InvalidJson(e.to_string()))
+}
+
+/// Client message failed validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ValidationError {
+    #[error("unsupported protocol version {0}")]
+    UnsupportedVersion(u8),
+    #[error("device name is empty or longer than {MAX_DEVICE_NAME_LEN} characters")]
+    InvalidDeviceName,
+    #[error("volume {0} is out of range 0..=100")]
+    VolumeOutOfRange(u8),
+    #[error("mouse delta exceeds +/-{MAX_MOUSE_DELTA}")]
+    MouseDeltaOutOfRange,
+    #[error("clipboard text is longer than {MAX_CLIPBOARD_LEN} characters")]
+    ClipboardTooLong,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn value<T: Serialize>(msg: &T) -> Value {
+        serde_json::to_value(msg).expect("serializable")
+    }
+
+    fn roundtrip<T>(msg: &T) -> T
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let text = serde_json::to_string(msg).expect("serializable");
+        serde_json::from_str(&text).expect("deserializable")
+    }
+
+    #[test]
+    fn hello_deserializes_and_serializes() {
+        let text = r#"{"t":"hello","ver":1,"device_id":"b1c2","token":"secret"}"#;
+        let msg: ClientMsg = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            msg,
+            ClientMsg::Hello {
+                ver: 1,
+                device_id: "b1c2".into(),
+                token: "secret".into(),
+            }
+        );
+        assert_eq!(value(&msg), serde_json::from_str::<Value>(text).unwrap());
+        assert_eq!(roundtrip(&msg), msg);
+    }
+
+    #[test]
+    fn volume_set_example() {
+        let text = r#"{"t":"volume_set","value":55,"id":12}"#;
+        let msg = parse_client_msg(text).unwrap();
+        assert_eq!(
+            msg,
+            ClientMsg::VolumeSet {
+                value: 55,
+                id: Some(12)
+            }
+        );
+        assert_eq!(value(&msg), serde_json::from_str::<Value>(text).unwrap());
+    }
+
+    #[test]
+    fn mouse_move_example() {
+        let text = r#"{"t":"mouse_move","dx":7,"dy":-3}"#;
+        let msg = parse_client_msg(text).unwrap();
+        assert_eq!(msg, ClientMsg::MouseMove { dx: 7, dy: -3 });
+        assert_eq!(value(&msg), serde_json::from_str::<Value>(text).unwrap());
+    }
+
+    #[test]
+    fn state_example() {
+        let text = r#"{"t":"state","volume":55,"muted":false}"#;
+        let msg: ServerMsg = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            msg,
+            ServerMsg::State {
+                volume: 55,
+                muted: false
+            }
+        );
+        assert_eq!(value(&msg), serde_json::from_str::<Value>(text).unwrap());
+    }
+
+    #[test]
+    fn absent_id_is_not_serialized() {
+        let msg = ClientMsg::VolumeSet {
+            value: 10,
+            id: None,
+        };
+        assert_eq!(
+            value(&msg),
+            json!({"t": "volume_set", "value": 10}),
+            "None id must be skipped"
+        );
+
+        let get = ClientMsg::GetState { id: None };
+        assert_eq!(value(&get), json!({"t": "get_state"}));
+    }
+
+    #[test]
+    fn ids_roundtrip_for_every_command() {
+        let commands = [
+            ClientMsg::VolumeSet {
+                value: 1,
+                id: Some(1),
+            },
+            ClientMsg::VolumeMute {
+                on: true,
+                id: Some(2),
+            },
+            ClientMsg::Power {
+                action: PowerAction::Sleep,
+                id: Some(3),
+            },
+            ClientMsg::GetState { id: Some(4) },
+        ];
+        for cmd in commands {
+            assert_eq!(roundtrip(&cmd), cmd);
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        let msg = parse_client_msg(r#"{"t":"get_state","id":5,"future":true}"#).unwrap();
+        assert_eq!(msg, ClientMsg::GetState { id: Some(5) });
+    }
+
+    #[test]
+    fn unknown_type_is_reported() {
+        let err = parse_client_msg(r#"{"t":"keyboard_type","text":"hi"}"#).unwrap_err();
+        assert_eq!(err, ParseError::UnknownType("keyboard_type".into()));
+    }
+
+    #[test]
+    fn malformed_json_is_reported() {
+        assert!(matches!(
+            parse_client_msg("{oops"),
+            Err(ParseError::InvalidJson(_))
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"id":1}"#),
+            Err(ParseError::InvalidJson(_))
+        ));
+    }
+
+    #[test]
+    fn all_client_variants_roundtrip() {
+        let messages = [
+            ClientMsg::Hello {
+                ver: 1,
+                device_id: "dev".into(),
+                token: "tok".into(),
+            },
+            ClientMsg::Pair {
+                ver: 1,
+                device_id: "dev".into(),
+                device_name: "Pixel".into(),
+                code: "code".into(),
+            },
+            ClientMsg::VolumeSet {
+                value: 100,
+                id: None,
+            },
+            ClientMsg::VolumeMute {
+                on: false,
+                id: None,
+            },
+            ClientMsg::Power {
+                action: PowerAction::DisplayOff,
+                id: Some(7),
+            },
+            ClientMsg::MouseMove {
+                dx: -2000,
+                dy: 2000,
+            },
+            ClientMsg::MouseButton {
+                btn: Button::Right,
+                act: Action::Down,
+            },
+            ClientMsg::MouseScroll { dx: 0, dy: -120 },
+            ClientMsg::GetState { id: None },
+            ClientMsg::ClipboardGet { id: Some(8) },
+            ClientMsg::ClipboardSet {
+                text: "привет".into(),
+                id: Some(9),
+            },
+            ClientMsg::MediaKey {
+                key: MediaKey::PlayPause,
+                id: None,
+            },
+            ClientMsg::KeepAwake {
+                on: true,
+                id: Some(10),
+            },
+        ];
+        for msg in messages {
+            assert_eq!(roundtrip(&msg), msg);
+            assert_eq!(msg.validate(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn all_server_variants_roundtrip() {
+        let messages = [
+            ServerMsg::Welcome {
+                ver: 1,
+                server_name: "DESKTOP".into(),
+                os: "windows".into(),
+            },
+            ServerMsg::Paired {
+                token: "tok".into(),
+            },
+            ServerMsg::State {
+                volume: 0,
+                muted: true,
+            },
+            ServerMsg::Clipboard {
+                text: "clip".into(),
+            },
+            ServerMsg::Ack { id: 42 },
+            ServerMsg::Error {
+                code: ErrorCode::BadRequest,
+                msg: "bad".into(),
+                id: None,
+            },
+            ServerMsg::Error {
+                code: ErrorCode::Unauthorized,
+                msg: "no".into(),
+                id: Some(9),
+            },
+        ];
+        for msg in messages {
+            assert_eq!(roundtrip(&msg), msg);
+            let json = serde_json::to_value(&msg).unwrap();
+            assert!(json.get("t").and_then(Value::as_str).is_some());
+            if let ServerMsg::Error { id, .. } = &msg {
+                assert_eq!(json.get("id").is_some(), id.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn error_codes_use_snake_case() {
+        let pairs = [
+            (ErrorCode::BadRequest, "bad_request"),
+            (ErrorCode::UnsupportedVersion, "unsupported_version"),
+            (ErrorCode::Unauthorized, "unauthorized"),
+            (ErrorCode::RateLimited, "rate_limited"),
+            (ErrorCode::PlatformError, "platform_error"),
+            (ErrorCode::NotSupported, "not_supported"),
+            (ErrorCode::Internal, "internal"),
+        ];
+        for (code, name) in pairs {
+            assert_eq!(code.as_str(), name);
+            assert_eq!(serde_json::to_value(code).unwrap(), json!(name));
+        }
+    }
+
+    #[test]
+    fn power_and_mouse_enums_are_lowercase() {
+        assert_eq!(
+            serde_json::to_value(PowerAction::Shutdown).unwrap(),
+            json!("shutdown")
+        );
+        assert_eq!(
+            serde_json::to_value(PowerAction::Sleep).unwrap(),
+            json!("sleep")
+        );
+        assert_eq!(
+            serde_json::to_value(PowerAction::DisplayOff).unwrap(),
+            json!("display_off")
+        );
+        assert_eq!(
+            serde_json::to_value(PowerAction::Lock).unwrap(),
+            json!("lock")
+        );
+        assert_eq!(
+            serde_json::to_value(PowerAction::Reboot).unwrap(),
+            json!("reboot")
+        );
+        assert_eq!(
+            serde_json::to_value(MediaKey::PlayPause).unwrap(),
+            json!("play_pause")
+        );
+        assert_eq!(serde_json::to_value(MediaKey::Next).unwrap(), json!("next"));
+        assert_eq!(
+            serde_json::to_value(Button::Middle).unwrap(),
+            json!("middle")
+        );
+        assert_eq!(serde_json::to_value(Action::Click).unwrap(), json!("click"));
+    }
+
+    #[test]
+    fn validation_rejects_bad_values() {
+        assert_eq!(
+            ClientMsg::VolumeSet {
+                value: 101,
+                id: None
+            }
+            .validate(),
+            Err(ValidationError::VolumeOutOfRange(101))
+        );
+        assert_eq!(
+            ClientMsg::MouseMove { dx: 2001, dy: 0 }.validate(),
+            Err(ValidationError::MouseDeltaOutOfRange)
+        );
+        assert_eq!(
+            ClientMsg::MouseScroll { dx: 0, dy: -2001 }.validate(),
+            Err(ValidationError::MouseDeltaOutOfRange)
+        );
+        assert_eq!(
+            ClientMsg::Hello {
+                ver: 2,
+                device_id: "d".into(),
+                token: "t".into()
+            }
+            .validate(),
+            Err(ValidationError::UnsupportedVersion(2))
+        );
+        assert_eq!(
+            ClientMsg::Pair {
+                ver: 1,
+                device_id: "d".into(),
+                device_name: "x".repeat(65),
+                code: "c".into()
+            }
+            .validate(),
+            Err(ValidationError::InvalidDeviceName)
+        );
+        assert_eq!(
+            ClientMsg::Pair {
+                ver: 1,
+                device_id: "d".into(),
+                device_name: String::new(),
+                code: "c".into()
+            }
+            .validate(),
+            Err(ValidationError::InvalidDeviceName)
+        );
+        assert_eq!(
+            ClientMsg::ClipboardSet {
+                text: "x".repeat(MAX_CLIPBOARD_LEN + 1),
+                id: None
+            }
+            .validate(),
+            Err(ValidationError::ClipboardTooLong)
+        );
+        assert_eq!(
+            ClientMsg::ClipboardSet {
+                text: "x".repeat(MAX_CLIPBOARD_LEN),
+                id: None
+            }
+            .validate(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn auth_messages_are_preauth_only() {
+        assert!(ClientMsg::Hello {
+            ver: 1,
+            device_id: "d".into(),
+            token: "t".into()
+        }
+        .is_preauth_allowed());
+        assert!(!ClientMsg::GetState { id: None }.is_preauth_allowed());
+        assert!(ClientMsg::MouseMove { dx: 0, dy: 0 }.is_mouse());
+        assert!(!ClientMsg::MouseButton {
+            btn: Button::Left,
+            act: Action::Click
+        }
+        .is_mouse());
+    }
+
+    #[test]
+    fn server_error_helper_skips_absent_id() {
+        let msg = ServerMsg::error(ErrorCode::BadRequest, "boom", None);
+        assert_eq!(
+            value(&msg),
+            json!({"t": "error", "code": "bad_request", "msg": "boom"})
+        );
+    }
+
+    #[test]
+    fn close_codes_match_spec() {
+        assert_eq!(CLOSE_TOO_BIG, 1009);
+        assert_eq!(CLOSE_UNSUPPORTED_VERSION, 4400);
+        assert_eq!(CLOSE_UNAUTHORIZED, 4401);
+        assert_eq!(CLOSE_RATE_LIMITED, 4429);
+        assert_eq!(CLOSE_OVERLOADED, 4503);
+        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(MAX_MESSAGE_SIZE, 4096);
+        assert_eq!(DEFAULT_PORT, 47800);
+    }
+}
