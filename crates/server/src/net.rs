@@ -7,18 +7,18 @@ use anyhow::Context;
 use futures_util::SinkExt;
 use protocol::{CLOSE_OVERLOADED, MAX_SESSIONS};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 
-/// TLS handshakes must not hold a session slot indefinitely.
+/// TLS handshakes must not hold a connection forever.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Binds the configured address, wraps connections in TLS and serves.
@@ -40,12 +40,25 @@ pub async fn serve(listener: TcpListener, state: Arc<ServerState>) -> anyhow::Re
     serve_inner(listener, state, None).await
 }
 
+/// Serves TLS WebSocket on an already-bound listener (used by tests).
+pub async fn serve_tls(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    tls: TlsIdentity,
+) -> anyhow::Result<()> {
+    serve_inner(listener, state, Some(tls.acceptor)).await
+}
+
 async fn serve_inner(
     listener: TcpListener,
     state: Arc<ServerState>,
     acceptor: Option<TlsAcceptor>,
 ) -> anyhow::Result<()> {
-    let sessions = Arc::new(AtomicUsize::new(0));
+    // Slots are taken only by connections that completed the TLS handshake.
+    // Charging them earlier let a few idle or slow TCP connections fill every
+    // slot for the whole handshake timeout and lock out a real client with
+    // `4503 too many sessions`.
+    let sessions = Arc::new(Semaphore::new(MAX_SESSIONS));
 
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -53,53 +66,49 @@ async fn serve_inner(
         let state = Arc::clone(&state);
         let sessions = Arc::clone(&sessions);
         let acceptor = acceptor.clone();
-        let active = sessions.fetch_add(1, Ordering::SeqCst);
 
         tokio::spawn(async move {
-            let _guard = SessionGuard {
-                count: Arc::clone(&sessions),
-            };
-            if active >= MAX_SESSIONS {
-                tracing::warn!(%peer, "rejecting connection: session limit reached");
-                reject_overloaded(stream, acceptor).await;
-                return;
-            }
-
-            if let Some(acceptor) = acceptor {
-                match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                    Ok(Ok(tls)) => {
-                        if let Err(err) = session::handle(tls, peer, state).await {
-                            tracing::debug!(%peer, %err, "connection ended with error");
+            match acceptor {
+                Some(acceptor) => {
+                    let stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                    {
+                        Ok(Ok(tls)) => tls,
+                        Ok(Err(err)) => {
+                            tracing::debug!(%peer, %err, "TLS handshake failed");
+                            return;
                         }
-                    }
-                    Ok(Err(err)) => tracing::debug!(%peer, %err, "TLS handshake failed"),
-                    Err(_) => tracing::debug!(%peer, "TLS handshake timed out"),
+                        Err(_) => {
+                            tracing::debug!(%peer, "TLS handshake timed out");
+                            return;
+                        }
+                    };
+                    serve_session(stream, peer, state, sessions).await;
                 }
-            } else if let Err(err) = session::handle(stream, peer, state).await {
-                tracing::debug!(%peer, %err, "connection ended with error");
+                None => serve_session(stream, peer, state, sessions).await,
             }
         });
     }
 }
 
-struct SessionGuard {
-    count: Arc<AtomicUsize>,
-}
-
-impl Drop for SessionGuard {
-    fn drop(&mut self) {
-        self.count.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-async fn reject_overloaded(stream: TcpStream, acceptor: Option<TlsAcceptor>) {
-    match acceptor {
-        Some(acceptor) => {
-            if let Ok(Ok(tls)) = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                reject_ws(tls).await;
-            }
-        }
-        None => reject_ws(stream).await,
+/// Serves one handshake-complete connection under the session limit.
+///
+/// The permit lives until the session ends, so a slot is free again as soon
+/// as the socket closes; a connection refused here got no slot at all.
+async fn serve_session<S>(
+    stream: S,
+    peer: SocketAddr,
+    state: Arc<ServerState>,
+    sessions: Arc<Semaphore>,
+) where
+    S: session::Transport + 'static,
+{
+    let Ok(_permit) = sessions.try_acquire_owned() else {
+        tracing::warn!(%peer, "rejecting connection: session limit reached");
+        reject_ws(stream).await;
+        return;
+    };
+    if let Err(err) = session::handle(stream, peer, state).await {
+        tracing::debug!(%peer, %err, "connection ended with error");
     }
 }
 
