@@ -57,7 +57,7 @@
 | `mouse_scroll` | `dx: i16`, `dy: i16` | Прокрутка в единицах WHEEL_DELTA (120 = один «щелчок»). Положительный `dy` — вверх |
 | `get_state` | `id?` | Запросить `state` |
 | `clipboard_get` | `id?` | Прочитать буфер обмена ПК; ответ — `clipboard` |
-| `clipboard_set` | `text: string (≤ 1500)`, `id?` | Заменить буфер обмена ПК текстом |
+| `clipboard_set` | `text: string (≤ 3800 байт в JSON)`, `id?` | Заменить буфер обмена ПК текстом |
 | `media_key` | `key: play_pause / next / prev / stop`, `id?` | Медиа-клавиша на ПК |
 | `keep_awake` | `on: bool`, `id?` | `on: true` — не давать ПК уснуть и гасить экран; `false` — вернуть обычное поведение |
 

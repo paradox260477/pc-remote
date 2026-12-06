@@ -24,9 +24,45 @@ pub const MAX_MOUSE_DELTA: i32 = 2000;
 /// Maximum length of a device name, characters.
 pub const MAX_DEVICE_NAME_LEN: usize = 64;
 
-/// Maximum length of a clipboard payload, characters. Keeps a `clipboard_set`
-/// frame well below [`MAX_MESSAGE_SIZE`] even for multi-byte text.
-pub const MAX_CLIPBOARD_LEN: usize = 1500;
+/// Maximum size of a clipboard payload in UTF-8 bytes, counting the escapes
+/// JSON adds. Measured in bytes, not characters: 1500 CJK characters take 4500
+/// bytes and 1500 emoji 6000, which overflowed [`MAX_MESSAGE_SIZE`]. The value
+/// leaves room for the envelope of a `clipboard_set` frame.
+pub const MAX_CLIPBOARD_BYTES: usize = 3800;
+
+/// Bytes one character takes inside a JSON string, escapes included.
+fn json_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        // Other control characters become `\u00XX`.
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Size of `text` once serialized into a JSON string.
+pub fn json_escaped_len(text: &str) -> usize {
+    text.chars().map(json_len).sum()
+}
+
+/// Cuts `text` down to [`MAX_CLIPBOARD_BYTES`] on a character boundary, so a
+/// long PC clipboard still yields a valid frame.
+pub fn fit_clipboard(text: &str) -> String {
+    if json_escaped_len(text) <= MAX_CLIPBOARD_BYTES {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len().min(MAX_CLIPBOARD_BYTES));
+    let mut used = 0;
+    for c in text.chars() {
+        let cost = json_len(c);
+        if used + cost > MAX_CLIPBOARD_BYTES {
+            break;
+        }
+        used += cost;
+        out.push(c);
+    }
+    out
+}
 
 /// WebSocket close code: message too big (RFC 6455).
 pub const CLOSE_TOO_BIG: u16 = 1009;
@@ -170,7 +206,7 @@ impl ClientMsg {
                 }
             }
             ClientMsg::ClipboardSet { text, .. } => {
-                if text.chars().count() > MAX_CLIPBOARD_LEN {
+                if json_escaped_len(text) > MAX_CLIPBOARD_BYTES {
                     return Err(ValidationError::ClipboardTooLong);
                 }
             }
@@ -356,7 +392,7 @@ pub enum ValidationError {
     VolumeOutOfRange(u8),
     #[error("mouse delta exceeds +/-{MAX_MOUSE_DELTA}")]
     MouseDeltaOutOfRange,
-    #[error("clipboard text is longer than {MAX_CLIPBOARD_LEN} characters")]
+    #[error("clipboard text is longer than {MAX_CLIPBOARD_BYTES} bytes")]
     ClipboardTooLong,
 }
 
@@ -687,7 +723,7 @@ mod tests {
         );
         assert_eq!(
             ClientMsg::ClipboardSet {
-                text: "x".repeat(MAX_CLIPBOARD_LEN + 1),
+                text: "x".repeat(MAX_CLIPBOARD_BYTES + 1),
                 id: None
             }
             .validate(),
@@ -695,12 +731,63 @@ mod tests {
         );
         assert_eq!(
             ClientMsg::ClipboardSet {
-                text: "x".repeat(MAX_CLIPBOARD_LEN),
+                text: "x".repeat(MAX_CLIPBOARD_BYTES),
                 id: None
             }
             .validate(),
             Ok(())
         );
+    }
+
+    #[test]
+    fn clipboard_limit_is_measured_in_bytes() {
+        // Cyrillic is two bytes per character and still fits.
+        let cyrillic = "Ж".repeat(1500);
+        assert_eq!(cyrillic.len(), 3000);
+        assert_eq!(
+            ClientMsg::ClipboardSet {
+                text: cyrillic,
+                id: None
+            }
+            .validate(),
+            Ok(())
+        );
+
+        // CJK (3 bytes) and emoji (4 bytes) used to overflow the 4 KiB frame.
+        for text in ["漢".repeat(1500), "😀".repeat(1500)] {
+            assert_eq!(
+                ClientMsg::ClipboardSet { text, id: None }.validate(),
+                Err(ValidationError::ClipboardTooLong)
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_text_is_counted_like_serde_does() {
+        // Quotes and backslashes double, control characters take six bytes.
+        assert_eq!(json_escaped_len("a\"b"), 4);
+        assert_eq!(json_escaped_len("\\"), 2);
+        assert_eq!(json_escaped_len("\u{1}"), 6);
+
+        let quotes = "\"".repeat(MAX_CLIPBOARD_BYTES / 2 + 1);
+        assert_eq!(
+            ClientMsg::ClipboardSet {
+                text: quotes,
+                id: None
+            }
+            .validate(),
+            Err(ValidationError::ClipboardTooLong)
+        );
+    }
+
+    #[test]
+    fn fit_clipboard_keeps_frames_inside_the_limit() {
+        let long = "😀".repeat(2000);
+        let fitted = fit_clipboard(&long);
+        assert!(json_escaped_len(&fitted) <= MAX_CLIPBOARD_BYTES);
+        // Cut on a character boundary, never in the middle of a code point.
+        assert!(fitted.chars().all(|c| c == '😀'));
+        assert_eq!(fit_clipboard("short"), "short");
     }
 
     #[test]
