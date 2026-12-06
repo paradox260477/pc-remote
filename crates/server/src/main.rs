@@ -1,4 +1,10 @@
 //! PC Remote server entry point.
+//!
+//! Linked as a Windows GUI application: the tray and the Run key start it
+//! without a console window. CLI runs borrow the parent terminal's console
+//! through [`console::attach`], so `--version`, `--help`, `--pair` and
+//! `--install-autostart` still print.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use anyhow::Context;
 use clap::Parser;
@@ -6,7 +12,7 @@ use pc_remote_server::config::{load_file_config, Config, FileConfig};
 use pc_remote_server::pairing;
 use pc_remote_server::tls::TlsIdentity;
 use pc_remote_server::{
-    autostart, discovery, logging, net, single_instance, state::ServerState, tray,
+    autostart, console, discovery, logging, net, single_instance, state::ServerState, tray,
 };
 use platform::PlatformHandle;
 use std::net::{IpAddr, Ipv4Addr};
@@ -52,7 +58,21 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = Args::parse();
+    // Must happen before parsing: --help/--version are printed straight to the
+    // console the terminal gave us (std handles are useless in a GUI process).
+    let has_console = console::init();
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(err) => {
+            // clap renders --help/--version as "errors" that exit successfully.
+            if err.use_stderr() {
+                console::eprint(&err.to_string());
+                return ExitCode::from(2);
+            }
+            console::print(&err.to_string());
+            return ExitCode::SUCCESS;
+        }
+    };
     let data_dir = args
         .data_dir
         .clone()
@@ -67,9 +87,9 @@ async fn main() -> ExitCode {
         .clone()
         .or_else(|| file.log_level.clone())
         .unwrap_or_else(|| "info".to_owned());
-    let _log = logging::init(&data_dir, &log_level);
+    let _log = logging::init(&data_dir, &log_level, has_console);
 
-    match run(args, data_dir.clone(), file).await {
+    match run(args, data_dir.clone(), file, has_console).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             report_fatal(&err, &data_dir, no_tray);
@@ -78,17 +98,22 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(mut args: Args, data_dir: PathBuf, file: FileConfig) -> anyhow::Result<()> {
+async fn run(
+    mut args: Args,
+    data_dir: PathBuf,
+    file: FileConfig,
+    has_console: bool,
+) -> anyhow::Result<()> {
     // Autostart management is a one-shot command: it does not need the state,
     // the certificate or the listener.
     if args.install_autostart {
         let command = autostart::enable(args.no_tray).context("failed to enable autostart")?;
-        println!("Autostart enabled: {command}");
+        console::println(&format!("Autostart enabled: {command}"));
         return Ok(());
     }
     if args.remove_autostart {
         autostart::disable().context("failed to disable autostart")?;
-        println!("Autostart disabled");
+        console::println("Autostart disabled");
         return Ok(());
     }
 
@@ -125,6 +150,7 @@ async fn run(mut args: Args, data_dir: PathBuf, file: FileConfig) -> anyhow::Res
         data_dir = %config.data_dir.display(),
         no_tray = args.no_tray,
         autostart = autostart::is_enabled(),
+        console = has_console,
         "starting pc-remote server"
     );
 
@@ -137,14 +163,11 @@ async fn run(mut args: Args, data_dir: PathBuf, file: FileConfig) -> anyhow::Res
         None => {
             let showed = single_instance::request_show(&config.data_dir);
             tracing::info!(showed, "another server instance is running; exiting");
-            println!(
-                "{}",
-                if showed {
-                    "PC Remote уже запущен — окно открыто в работающем экземпляре."
-                } else {
-                    "PC Remote уже запущен (без окна сопряжения)."
-                }
-            );
+            console::println(if showed {
+                "PC Remote уже запущен — окно открыто в работающем экземпляре."
+            } else {
+                "PC Remote уже запущен (без окна сопряжения)."
+            });
             return Ok(());
         }
     };
@@ -230,16 +253,16 @@ fn print_pairing(state: &ServerState, fingerprint: &str, host: &str) -> anyhow::
     let code = state.pairing.open();
     let uri = pairing::pairing_uri(host, state.config.port, fingerprint, &code);
 
-    println!(
+    console::println(&format!(
         "\nPairing window open for {} seconds.\nScan this QR from the Android app:\n",
         protocol::PAIRING_WINDOW.as_secs()
-    );
-    println!("{}", pairing::render_unicode(&uri)?);
-    println!("URI: {uri}\n");
+    ));
+    console::println(&pairing::render_unicode(&uri)?);
+    console::println(&format!("URI: {uri}\n"));
 
     let image = state.config.data_dir.join("pairing-qr.bmp");
     match pairing::write_bmp(&uri, &image, 8) {
-        Ok(()) => println!("QR image: {}\n", image.display()),
+        Ok(()) => console::println(&format!("QR image: {}\n", image.display())),
         Err(err) => tracing::warn!(%err, "failed to write the QR image"),
     }
     Ok(())
@@ -253,7 +276,7 @@ fn print_pairing(state: &ServerState, fingerprint: &str, host: &str) -> anyhow::
 fn report_fatal(err: &anyhow::Error, data_dir: &Path, no_tray: bool) {
     let message = format!("{err:#}");
     tracing::error!(error = %message, "server stopped");
-    eprintln!("pc-remote: {message}");
+    console::eprintln(&format!("pc-remote: {message}"));
 
     if no_tray {
         return;

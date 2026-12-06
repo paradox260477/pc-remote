@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod autostart;
 pub mod config;
+pub mod console;
 pub mod devices;
 pub mod discovery;
 pub mod logging;

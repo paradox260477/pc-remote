@@ -4,7 +4,6 @@
 //! Tokens, pairing codes and clipboard contents must never be logged; the
 //! WebSocket libraries are capped at `warn` for that reason.
 
-use std::io::IsTerminal;
 use std::path::Path;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -23,8 +22,9 @@ pub struct LogGuard {
 /// Installs the subscriber and the panic hook.
 ///
 /// A log directory that cannot be created disables file logging instead of
-/// preventing the server from starting.
-pub fn init(data_dir: &Path, level: &str) -> LogGuard {
+/// preventing the server from starting. `console` is false for a silent start
+/// from the Run key, where writing to stdout would go nowhere.
+pub fn init(data_dir: &Path, level: &str, console: bool) -> LogGuard {
     // `tungstenite` logs raw frames at TRACE, which would expose the `hello`
     // token and the `pair` code. Cap them regardless of the requested level.
     let spec = format!("{level},tungstenite=warn,tokio_tungstenite=warn");
@@ -34,14 +34,16 @@ pub fn init(data_dir: &Path, level: &str) -> LogGuard {
         })
     };
 
-    let stdout_layer = fmt::layer()
-        .with_ansi(std::io::stdout().is_terminal())
-        .with_writer(std::io::stdout)
-        .with_filter(filter());
+    let stdout_layer = console.then(|| {
+        fmt::layer()
+            .with_ansi(crate::console::is_console())
+            .with_writer(crate::console::Writer::default())
+            .with_filter(filter())
+    });
 
     let file = open_file(data_dir);
-    match file {
-        Some((writer, guard)) => {
+    match (file, stdout_layer) {
+        (Some((writer, guard)), Some(stdout_layer)) => {
             let file_layer = fmt::layer()
                 .with_ansi(false)
                 .with_writer(writer)
@@ -55,8 +57,24 @@ pub fn init(data_dir: &Path, level: &str) -> LogGuard {
                 _worker: Some(guard),
             }
         }
-        None => {
+        (Some((writer, guard)), None) => {
+            let file_layer = fmt::layer()
+                .with_ansi(false)
+                .with_writer(writer)
+                .with_filter(filter());
+            tracing_subscriber::registry().with(file_layer).init();
+            install_panic_hook();
+            LogGuard {
+                _worker: Some(guard),
+            }
+        }
+        (None, Some(stdout_layer)) => {
             tracing_subscriber::registry().with(stdout_layer).init();
+            install_panic_hook();
+            LogGuard { _worker: None }
+        }
+        (None, None) => {
+            tracing_subscriber::registry().init();
             install_panic_hook();
             LogGuard { _worker: None }
         }
