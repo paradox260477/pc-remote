@@ -138,7 +138,13 @@ impl DeviceStore {
         // to keep the server from starting. `fs::rename` replaces an existing
         // file on Windows (MoveFileExW with MOVEFILE_REPLACE_EXISTING) and on
         // Unix, so the swap is atomic.
-        let temp = self.path.with_extension("json.tmp");
+        // Unique per write: two servers pointed at one data directory (tests do
+        // that in parallel) must not fight over a single temporary name.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = self
+            .path
+            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         {
             let mut file = fs::File::create(&temp)
                 .with_context(|| format!("failed to create {}", temp.display()))?;
@@ -272,7 +278,13 @@ mod tests {
         store.upsert("device-1", "Pixel").unwrap();
         store.upsert("device-1", "Pixel 9").unwrap();
 
-        assert!(!path.with_extension("json.tmp").exists());
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
         let reloaded = DeviceStore::load(&path).unwrap();
         assert_eq!(reloaded.len(), 1);
         assert!(fs::read_to_string(&path).unwrap().starts_with('['));
