@@ -1,5 +1,7 @@
 package ru.pcremote.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,13 +13,36 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mouse
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.TvOff
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -36,12 +61,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import android.content.ClipData
-import android.content.ClipboardManager
 import ru.pcremote.app.R
 import ru.pcremote.app.net.ConnectionState
 import ru.pcremote.app.net.MediaKey
@@ -84,11 +108,13 @@ fun ControlScreen(
             Tab(
                 selected = tab == 0,
                 onClick = { tab = 0 },
+                icon = { Icon(Icons.Default.Tune, contentDescription = null) },
                 text = { Text(stringResource(R.string.tab_controls)) },
             )
             Tab(
                 selected = tab == 1,
                 onClick = { tab = 1 },
+                icon = { Icon(Icons.Default.TouchApp, contentDescription = null) },
                 text = { Text(stringResource(R.string.tab_touchpad)) },
             )
         }
@@ -227,6 +253,11 @@ private fun TouchpadTab(
                         .weight(1f)
                         .height(52.dp),
                 ) {
+                    Icon(
+                        imageVector = button.icon(),
+                        contentDescription = null,
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(stringResource(button.labelRes()))
                 }
             }
@@ -238,6 +269,12 @@ private fun MouseButton.labelRes(): Int = when (this) {
     MouseButton.Left -> R.string.mouse_left
     MouseButton.Right -> R.string.mouse_right
     MouseButton.Middle -> R.string.mouse_middle
+}
+
+private fun MouseButton.icon(): ImageVector = when (this) {
+    MouseButton.Left -> Icons.Default.Mouse
+    MouseButton.Middle -> Icons.Default.TouchApp
+    MouseButton.Right -> Icons.Default.Mouse
 }
 
 @Composable
@@ -268,11 +305,17 @@ private fun Header(
                 )
             }
         }
-        TextButton(onClick = onRefresh) {
-            Text(stringResource(R.string.refresh))
+        IconButton(onClick = onRefresh) {
+            Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = stringResource(R.string.refresh),
+            )
         }
-        TextButton(onClick = onDisconnect) {
-            Text(stringResource(R.string.disconnect))
+        IconButton(onClick = onDisconnect) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.Logout,
+                contentDescription = stringResource(R.string.disconnect),
+            )
         }
     }
 }
@@ -331,6 +374,12 @@ private fun VolumeCard(
                 FilterChip(
                     selected = muted,
                     onClick = { onMuteChange(!muted) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                            contentDescription = null,
+                        )
+                    },
                     label = {
                         Text(
                             stringResource(if (muted) R.string.unmute else R.string.mute),
@@ -373,6 +422,11 @@ private fun PowerCard(onPower: (PowerAction) -> Unit) {
                     .fillMaxWidth()
                     .height(52.dp),
             ) {
+                Icon(
+                    imageVector = Icons.Default.TvOff,
+                    contentDescription = null,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(stringResource(R.string.power_display_off))
             }
 
@@ -382,6 +436,11 @@ private fun PowerCard(onPower: (PowerAction) -> Unit) {
                     .fillMaxWidth()
                     .height(52.dp),
             ) {
+                Icon(
+                    imageVector = Icons.Default.Bedtime,
+                    contentDescription = null,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(stringResource(R.string.power_sleep))
             }
 
@@ -391,6 +450,11 @@ private fun PowerCard(onPower: (PowerAction) -> Unit) {
                     .fillMaxWidth()
                     .height(52.dp),
             ) {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(stringResource(R.string.power_lock))
             }
 
@@ -404,6 +468,11 @@ private fun PowerCard(onPower: (PowerAction) -> Unit) {
                     contentColor = MaterialTheme.colorScheme.onError,
                 ),
             ) {
+                Icon(
+                    imageVector = Icons.Default.RestartAlt,
+                    contentDescription = null,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(stringResource(R.string.power_reboot))
             }
 
@@ -417,6 +486,11 @@ private fun PowerCard(onPower: (PowerAction) -> Unit) {
                     contentColor = MaterialTheme.colorScheme.onError,
                 ),
             ) {
+                Icon(
+                    imageVector = Icons.Default.PowerSettingsNew,
+                    contentDescription = null,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(stringResource(R.string.power_shutdown))
             }
         }
@@ -455,13 +529,16 @@ private fun MediaCard(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 MediaKey.entries.forEach { key ->
-                    OutlinedButton(
+                    FilledTonalIconButton(
                         onClick = { onMediaKey(key) },
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp),
                     ) {
-                        Text(stringResource(key.labelRes()))
+                        Icon(
+                            imageVector = key.icon(),
+                            contentDescription = stringResource(key.labelRes()),
+                        )
                     }
                 }
             }
@@ -480,6 +557,13 @@ private fun MediaCard(
             }
         }
     }
+}
+
+private fun MediaKey.icon(): ImageVector = when (this) {
+    MediaKey.Prev -> Icons.Default.SkipPrevious
+    MediaKey.PlayPause -> Icons.Default.PlayArrow
+    MediaKey.Next -> Icons.Default.SkipNext
+    MediaKey.Stop -> Icons.Default.Stop
 }
 
 private fun MediaKey.labelRes(): Int = when (this) {
@@ -531,6 +615,11 @@ private fun ClipboardCard(
                     .fillMaxWidth()
                     .height(48.dp),
             ) {
+                Icon(
+                    imageVector = Icons.Default.Send,
+                    contentDescription = null,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(stringResource(R.string.clipboard_send))
             }
 
@@ -540,6 +629,11 @@ private fun ClipboardCard(
                     .fillMaxWidth()
                     .height(48.dp),
             ) {
+                Icon(
+                    imageVector = Icons.Default.Download,
+                    contentDescription = null,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(stringResource(R.string.clipboard_get))
             }
 
@@ -564,6 +658,11 @@ private fun ClipboardCard(
                             .fillMaxWidth()
                             .height(48.dp),
                     ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = null,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(stringResource(R.string.clipboard_copy))
                     }
                 }
