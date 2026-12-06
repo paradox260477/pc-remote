@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,7 +90,14 @@ class AppViewModel(
 
     private var deviceId: String? = null
 
-    private var volumeJob: Job? = null
+    /** Volume values to send; conflation keeps only the newest while busy. */
+    private val volumeTargets = Channel<Int>(Channel.CONFLATED)
+
+    /** Last value handed to the socket; reset when a new connection starts. */
+    private var lastSentVolume: Int? = null
+
+    /** When the last volume command went out; older echoes must not move the slider. */
+    private var lastVolumeSentAt = 0L
 
     /** Connection a retry loop may reopen; `null` while pairing or after cancel. */
     private var session: Session? = null
@@ -144,6 +152,19 @@ class AppViewModel(
         viewModelScope.launch {
             remote.events.collect(::onServerMessage)
         }
+        // Volume pump: one command per interval, newest value wins.
+        viewModelScope.launch {
+            for (value in volumeTargets) {
+                if (value != lastSentVolume) {
+                    lastSentVolume = value
+                    lastVolumeSentAt = System.currentTimeMillis()
+                    if (remote.send(ClientCommand.VolumeSet(value)) == null) {
+                        _events.tryEmit(UiEvent.NotConnected)
+                    }
+                }
+                delay(VOLUME_INTERVAL_MS)
+            }
+        }
     }
 
     /** Validates the form, persists it and starts the connection. */
@@ -175,7 +196,7 @@ class AppViewModel(
             return
         }
 
-        volumeJob?.cancel()
+        lastSentVolume = null
         _ui.update { it.copy(settings = settings) }
         viewModelScope.launch {
             settingsRepository.save(settings)
@@ -195,7 +216,7 @@ class AppViewModel(
             return
         }
 
-        volumeJob?.cancel()
+        lastSentVolume = null
         // A one-time code cannot be replayed, so pairing never retries itself.
         stopSession()
         val settings = ConnectionSettings(
@@ -223,7 +244,7 @@ class AppViewModel(
     }
 
     fun disconnect() {
-        volumeJob?.cancel()
+        lastSentVolume = null
         stopSession()
         remote.disconnect()
     }
@@ -297,19 +318,16 @@ class AppViewModel(
     }
 
     /**
-     * Updates the local volume immediately and sends a throttled command, so
-     * dragging the slider does not flood the socket.
+     * Updates the local volume and sends it while the slider is still moving.
+     *
+     * A conflated queue plus a fixed interval keeps the PC in step with the
+     * finger without flooding the socket: the first value goes out at once and
+     * any later ones replace each other, so the value the user lets go at is
+     * always the last one sent.
      */
     fun setVolume(value: Int) {
-        val volume = value.coerceIn(0, 100)
-        _ui.update { it.copy(volume = volume) }
-        volumeJob?.cancel()
-        volumeJob = viewModelScope.launch {
-            delay(VOLUME_THROTTLE_MS)
-            if (remote.send(ClientCommand.VolumeSet(volume)) == null) {
-                _events.tryEmit(UiEvent.NotConnected)
-            }
-        }
+        _ui.update { it.copy(volume = value.coerceIn(0, 100)) }
+        volumeTargets.trySend(value.coerceIn(0, 100))
     }
 
     fun setMuted(muted: Boolean) {
@@ -382,7 +400,13 @@ class AppViewModel(
     private fun onServerMessage(message: ServerMessage) {
         when (message) {
             is ServerMessage.State -> _ui.update {
-                it.copy(volume = message.volume, muted = message.muted)
+                // While the user drags, the PC reports every step it applied;
+                // letting those echoes through would fight the finger.
+                val settled = System.currentTimeMillis() - lastVolumeSentAt > VOLUME_ECHO_WINDOW_MS
+                it.copy(
+                    volume = if (settled) message.volume else it.volume,
+                    muted = message.muted,
+                )
             }
 
             is ServerMessage.Paired -> {
@@ -431,7 +455,11 @@ class AppViewModel(
     }
 
     companion object {
-        private const val VOLUME_THROTTLE_MS = 70L
+        /** ~10 updates per second: smooth, and well under the server's cap. */
+        private const val VOLUME_INTERVAL_MS = 100L
+
+        /** Delay after which a server echo may move the slider again. */
+        private const val VOLUME_ECHO_WINDOW_MS = 500L
 
         fun factory(context: Context): ViewModelProvider.Factory = viewModelFactory {
             initializer {
