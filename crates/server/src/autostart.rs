@@ -49,7 +49,7 @@ pub fn entry() -> Option<String> {
 /// otherwise start the old copy (or nothing). The user's tray preference is
 /// kept. Returns the new command line when it changed.
 #[cfg(windows)]
-pub fn sync_current(no_tray: bool) -> Result<Option<String>> {
+pub fn sync_current(_no_tray: bool) -> Result<Option<String>> {
     use anyhow::Context;
 
     let Some(stored) = entry() else {
@@ -57,11 +57,13 @@ pub fn sync_current(no_tray: bool) -> Result<Option<String>> {
     };
     let current = std::env::current_exe().context("failed to locate the server executable")?;
     let stored_tray = !stored.contains("--no-tray");
-    let matches = quoted_path(&stored)
+    // Only the executable path is compared: the tray preference belongs to the
+    // user, so a differing `--no-tray` must not rewrite the registry on every
+    // start (which also logged a bogus "stale entry" line each time).
+    let same_binary = quoted_path(&stored)
         .map(|path| paths_equal(Path::new(path), &current))
-        .unwrap_or(false)
-        && stored_tray != no_tray;
-    if matches {
+        .unwrap_or(false);
+    if same_binary {
         return Ok(None);
     }
 
