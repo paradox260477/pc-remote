@@ -217,6 +217,8 @@ struct Session {
     /// Buttons pressed via `down` and not yet released.
     pressed: Vec<Button>,
     ignore_mouse_until: Option<Instant>,
+    /// This session holds a keep-awake request that must be dropped on exit.
+    keep_awake: bool,
 }
 
 impl Session {
@@ -226,6 +228,7 @@ impl Session {
             limiter: RateLimiter::new(),
             pressed: Vec::new(),
             ignore_mouse_until: None,
+            keep_awake: false,
         }
     }
 
@@ -315,7 +318,46 @@ impl Session {
                 tracing::debug!(%err, "failed to release mouse button");
             }
         }
+        // A phone that asked for "keep awake" and then vanished must not leave
+        // the PC unable to sleep until the server restarts.
+        self.release_keep_awake().await;
         let _ = sink.close().await;
+    }
+
+    /// Applies a keep-awake request, counting it across all sessions.
+    async fn set_keep_awake(&mut self, on: bool) -> Result<(), PlatformError> {
+        if on == self.keep_awake {
+            return Ok(());
+        }
+        if on {
+            let first = self.state.acquire_keep_awake();
+            if first {
+                if let Err(err) = self.state.platform.set_keep_awake(true).await {
+                    self.state.release_keep_awake();
+                    return Err(err);
+                }
+            }
+            self.keep_awake = true;
+        } else {
+            self.keep_awake = false;
+            if self.state.release_keep_awake() {
+                self.state.platform.set_keep_awake(false).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops this session's request, turning the platform flag off if it was
+    /// the last one.
+    async fn release_keep_awake(&mut self) {
+        if !std::mem::take(&mut self.keep_awake) {
+            return;
+        }
+        if self.state.release_keep_awake() {
+            if let Err(err) = self.state.platform.set_keep_awake(false).await {
+                tracing::warn!(%err, "failed to release keep-awake");
+            }
+        }
     }
 
     async fn on_text(&mut self, text: &str, sink: &mut SinkOf, id: Option<u32>) -> Control {
@@ -436,8 +478,9 @@ impl Session {
             }
             ClientMsg::ClipboardGet { .. } => match self.state.platform.clipboard_text().await {
                 Ok(text) => {
-                    // The phone only needs a short snippet; keep the frame small.
-                    let text: String = text.chars().take(protocol::MAX_CLIPBOARD_LEN).collect();
+                    // The phone only needs a short snippet; keep the frame small
+                    // even when the text is Cyrillic, CJK or emoji.
+                    let text = protocol::fit_clipboard(&text);
                     let _ = send_msg(sink, &ServerMsg::Clipboard { text }).await;
                     self.send_ack(sink, id).await;
                 }
@@ -459,7 +502,7 @@ impl Session {
             }
             ClientMsg::KeepAwake { on, .. } => {
                 tracing::info!(on, "keep_awake");
-                match self.state.platform.set_keep_awake(on).await {
+                match self.set_keep_awake(on).await {
                     Ok(()) => self.send_ack(sink, id).await,
                     Err(err) => self.send_platform_error(sink, err, id).await,
                 }

@@ -580,6 +580,63 @@ async fn clipboard_media_keys_and_keep_awake_reach_the_platform() {
     let _ = std::fs::remove_dir_all(&fixture.data_dir);
 }
 
+#[tokio::test]
+async fn disconnecting_releases_keep_awake() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    hello(&mut ws, &fixture).await;
+
+    send(
+        &mut ws,
+        &ClientMsg::KeepAwake {
+            on: true,
+            id: Some(1),
+        },
+    )
+    .await;
+    expect_ack(&mut ws, 1).await;
+    assert!(fixture.mock.calls().contains(&MockCall::KeepAwake(true)));
+
+    // A phone that vanishes must not leave the PC unable to sleep.
+    let _ = ws.close(None).await;
+    wait_for_call(&fixture.mock, MockCall::KeepAwake(false)).await;
+
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
+#[tokio::test]
+async fn keep_awake_is_held_until_the_last_session_leaves() {
+    let fixture = start().await;
+    let mut first = connect(&fixture).await;
+    hello(&mut first, &fixture).await;
+    let mut second = connect(&fixture).await;
+    hello(&mut second, &fixture).await;
+
+    for ws in [&mut first, &mut second] {
+        send(
+            ws,
+            &ClientMsg::KeepAwake {
+                on: true,
+                id: Some(1),
+            },
+        )
+        .await;
+        expect_ack(ws, 1).await;
+    }
+
+    let _ = first.close(None).await;
+    sleep(Duration::from_millis(300)).await;
+    assert!(
+        !fixture.mock.calls().contains(&MockCall::KeepAwake(false)),
+        "the second session still holds the request"
+    );
+
+    let _ = second.close(None).await;
+    wait_for_call(&fixture.mock, MockCall::KeepAwake(false)).await;
+
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
 /// Reads messages until the ack for `id` arrives, skipping `state` updates.
 async fn expect_ack(ws: &mut Ws, id: u32) {
     loop {
