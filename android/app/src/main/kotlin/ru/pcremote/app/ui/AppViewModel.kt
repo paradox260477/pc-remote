@@ -24,7 +24,6 @@ import ru.pcremote.app.data.SettingsRepository
 import ru.pcremote.app.net.ClientCommand
 import ru.pcremote.app.net.ConnectionConfig
 import ru.pcremote.app.net.ConnectionState
-import ru.pcremote.app.net.MAX_CLIPBOARD_LEN
 import ru.pcremote.app.net.MAX_DEVICE_NAME_LEN
 import ru.pcremote.app.net.MediaKey
 import ru.pcremote.app.net.MouseAction
@@ -34,6 +33,7 @@ import ru.pcremote.app.net.PowerAction
 import ru.pcremote.app.net.RemoteClient
 import ru.pcremote.app.net.ServerMessage
 import ru.pcremote.app.net.buildWebSocketUrl
+import ru.pcremote.app.net.clipForClipboard
 import ru.pcremote.app.net.isFingerprint
 import ru.pcremote.app.net.normalizeFingerprint
 
@@ -245,7 +245,9 @@ class AppViewModel(
 
     fun sendClipboard(text: String) {
         if (text.isBlank()) return
-        val clipped = text.take(MAX_CLIPBOARD_LEN)
+        // The server caps the frame in bytes, so cut on a character boundary.
+        val clipped = clipForClipboard(text)
+        if (clipped.isEmpty()) return
         if (remote.send(ClientCommand.ClipboardSet(clipped)) == null) {
             _events.tryEmit(UiEvent.NotConnected)
         }

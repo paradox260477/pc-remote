@@ -15,8 +15,58 @@ const val PROTOCOL_VERSION: Int = 1
 /** Maximum device name length accepted by the server. */
 const val MAX_DEVICE_NAME_LEN: Int = 64
 
-/** Maximum clipboard text length accepted by the server, characters. */
-const val MAX_CLIPBOARD_LEN: Int = 1500
+/**
+ * Maximum clipboard payload in UTF-8 bytes, JSON escapes included.
+ *
+ * Measured in bytes, not characters: the server caps the whole frame at 4 KiB,
+ * which 1500 CJK characters (4500 bytes) or emoji (6000 bytes) exceeded.
+ */
+const val MAX_CLIPBOARD_BYTES: Int = 3800
+
+/** Bytes one code point takes inside a JSON string, escapes included. */
+private fun jsonLength(codePoint: Int): Int = when {
+    codePoint == '"'.code || codePoint == '\\'.code ||
+        codePoint == 0x08 || codePoint == 0x0C ||
+        codePoint == 0x0A || codePoint == 0x0D || codePoint == 0x09 -> 2
+    codePoint < 0x20 -> 6
+    codePoint < 0x80 -> 1
+    codePoint < 0x800 -> 2
+    codePoint < 0x10000 -> 3
+    else -> 4
+}
+
+/** Size of [text] once it is serialized into a JSON string. */
+fun jsonEscapedLen(text: String): Int {
+    var total = 0
+    var index = 0
+    while (index < text.length) {
+        val codePoint = text.codePointAt(index)
+        total += jsonLength(codePoint)
+        index += Character.charCount(codePoint)
+    }
+    return total
+}
+
+/**
+ * Cuts [text] down to [MAX_CLIPBOARD_BYTES] on a character boundary, so a long
+ * phone clipboard still produces a frame the server accepts.
+ */
+fun clipForClipboard(text: String): String {
+    if (jsonEscapedLen(text) <= MAX_CLIPBOARD_BYTES) return text
+
+    val out = StringBuilder(text.length)
+    var used = 0
+    var index = 0
+    while (index < text.length) {
+        val codePoint = text.codePointAt(index)
+        val cost = jsonLength(codePoint)
+        if (used + cost > MAX_CLIPBOARD_BYTES) break
+        used += cost
+        out.appendCodePoint(codePoint)
+        index += Character.charCount(codePoint)
+    }
+    return out.toString()
+}
 
 /** Commands sent by the client to the server. */
 sealed interface ClientCommand {
@@ -191,8 +241,8 @@ fun encode(command: ClientCommand, id: Long? = null): String = buildJsonObject {
         }
 
         is ClientCommand.ClipboardSet -> {
-            require(command.text.length <= MAX_CLIPBOARD_LEN) {
-                "clipboard text must be at most $MAX_CLIPBOARD_LEN characters"
+            require(jsonEscapedLen(command.text) <= MAX_CLIPBOARD_BYTES) {
+                "clipboard text must be at most $MAX_CLIPBOARD_BYTES bytes"
             }
             put("t", "clipboard_set")
             put("text", command.text)
