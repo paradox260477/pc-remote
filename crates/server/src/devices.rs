@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,15 +34,31 @@ pub struct DeviceStore {
 
 impl DeviceStore {
     /// Loads the registry, treating a missing file as empty.
+    ///
+    /// An unreadable file (power loss mid-write, hand editing) is moved aside
+    /// and the server starts with no paired devices: refusing to start would
+    /// leave nothing to fix from the tray.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let records = if path.exists() {
-            let data = fs::read_to_string(&path)
-                .with_context(|| format!("failed to read {}", path.display()))?;
-            serde_json::from_str(&data)
-                .with_context(|| format!("invalid device registry {}", path.display()))?
-        } else {
-            Vec::new()
+        let records = match fs::read_to_string(&path) {
+            Ok(data) => match serde_json::from_str(&data) {
+                Ok(records) => records,
+                Err(err) => {
+                    let backup = path.with_extension("json.bad");
+                    let moved = fs::rename(&path, &backup).is_ok();
+                    tracing::warn!(
+                        %err,
+                        path = %path.display(),
+                        backup = moved.then(|| backup.display().to_string()),
+                        "device registry is unreadable; starting with no paired devices"
+                    );
+                    Vec::new()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", path.display()))
+            }
         };
         Ok(Self {
             path,
@@ -116,10 +133,27 @@ impl DeviceStore {
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let json = serde_json::to_string_pretty(records)?;
-        // A rename would be atomic, but Windows refuses to replace existing
-        // files; devices.json is small enough that a direct write is fine.
-        fs::write(&self.path, json)
-            .with_context(|| format!("failed to write {}", self.path.display()))?;
+        // Write to a sibling file and rename over the registry: a crash in the
+        // middle of the write would otherwise leave a truncated JSON that used
+        // to keep the server from starting. `fs::rename` replaces an existing
+        // file on Windows (MoveFileExW with MOVEFILE_REPLACE_EXISTING) and on
+        // Unix, so the swap is atomic.
+        let temp = self.path.with_extension("json.tmp");
+        {
+            let mut file = fs::File::create(&temp)
+                .with_context(|| format!("failed to create {}", temp.display()))?;
+            file.write_all(json.as_bytes())
+                .with_context(|| format!("failed to write {}", temp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("failed to flush {}", temp.display()))?;
+        }
+        fs::rename(&temp, &self.path).with_context(|| {
+            format!(
+                "failed to replace {} with {}",
+                self.path.display(),
+                temp.display()
+            )
+        })?;
         Ok(())
     }
 }
@@ -157,14 +191,12 @@ mod tests {
     use super::*;
 
     fn temp_store() -> (DeviceStore, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "pc-remote-devices-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // Always unique: several tests run in parallel and SystemTime alone can
+        // repeat on Windows' coarse clock, making them share one registry file.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("pc-remote-devices-{}-{seq}", std::process::id()));
         let path = dir.join("devices.json");
         (DeviceStore::load(&path).unwrap(), path)
     }
@@ -210,5 +242,39 @@ mod tests {
         let b = generate_token();
         assert_ne!(a, b);
         assert_eq!(a.len(), 43);
+    }
+
+    #[test]
+    fn a_broken_registry_is_moved_aside_and_still_loads() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-remote-devices-bad-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("devices.json");
+        // A truncated write, as after a power loss.
+        fs::write(&path, "[{\"device_id\":\"pixel\",\"token_hash\"").unwrap();
+
+        let store = DeviceStore::load(&path).expect("a broken registry must not block startup");
+        assert_eq!(store.len(), 0);
+        assert!(!path.exists(), "the broken file is moved aside");
+        assert!(dir.join("devices.json.bad").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_leaves_a_valid_file_and_no_temporary() {
+        let (store, path) = temp_store();
+        store.upsert("device-1", "Pixel").unwrap();
+        store.upsert("device-1", "Pixel 9").unwrap();
+
+        assert!(!path.with_extension("json.tmp").exists());
+        let reloaded = DeviceStore::load(&path).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert!(fs::read_to_string(&path).unwrap().starts_with('['));
     }
 }
