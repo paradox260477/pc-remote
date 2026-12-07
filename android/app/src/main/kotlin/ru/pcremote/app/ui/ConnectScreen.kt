@@ -1,13 +1,11 @@
 package ru.pcremote.app.ui
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -15,11 +13,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -29,9 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,7 +32,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -47,9 +39,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import ru.pcremote.app.R
 import ru.pcremote.app.net.ConnectionState
-import ru.pcremote.app.net.DiscoveredServer
-import ru.pcremote.app.net.DiscoveryUpdate
-import ru.pcremote.app.net.MdnsDiscovery
 import ru.pcremote.app.net.PairingInfo
 import ru.pcremote.app.net.parsePairingUri
 
@@ -64,7 +53,6 @@ fun ConnectScreen(
     var host by rememberSaveable(state.settings) { mutableStateOf(state.settings.host) }
     var port by rememberSaveable(state.settings) { mutableStateOf(state.settings.port.toString()) }
     var scanning by remember { mutableStateOf(false) }
-    var discovering by remember { mutableStateOf(false) }
     var invalidQr by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     val connecting = state.connection is ConnectionState.Connecting
@@ -104,21 +92,6 @@ fun ConnectScreen(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(stringResource(R.string.scan_button))
-        }
-
-        OutlinedButton(
-            onClick = { discovering = true },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp),
-            enabled = !connecting && state.loaded,
-        ) {
-            Icon(
-                imageVector = Icons.Default.Search,
-                contentDescription = null,
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(stringResource(R.string.discover_button))
         }
 
         if (invalidQr) {
@@ -222,103 +195,7 @@ fun ConnectScreen(
                 onDismiss = { scanning = false },
             )
         }
-
-
-        if (discovering) {
-            DiscoverDialog(
-                onSelect = { server ->
-                    discovering = false
-                    // Keeps the pinned certificate and token of the saved
-                    // pairing; only the address may have moved.
-                    host = server.host
-                    port = server.port.toString()
-                },
-                onDismiss = { discovering = false },
-            )
-        }
     }
-}
-
-/** Lists PC Remote servers advertised over mDNS and fills in their address. */
-@Composable
-private fun DiscoverDialog(
-    onSelect: (DiscoveredServer) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val context = LocalContext.current
-    val discovery = remember(context) { MdnsDiscovery(context) }
-    var servers by remember { mutableStateOf(emptyList<DiscoveredServer>()) }
-    var unavailable by remember { mutableStateOf(false) }
-
-    LaunchedEffect(discovery) {
-        discovery.discover().collect { update ->
-            when (update) {
-                is DiscoveryUpdate.Servers -> {
-                    servers = update.servers
-                    unavailable = false
-                }
-                DiscoveryUpdate.Unavailable -> unavailable = true
-            }
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.discover_title)) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .heightIn(max = 280.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (unavailable) {
-                    ErrorCard(text = stringResource(R.string.discover_failed))
-                } else if (servers.isEmpty()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.width(18.dp),
-                            strokeWidth = 2.dp,
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Text(
-                            text = stringResource(R.string.discover_searching),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                } else {
-                    servers.forEach { server ->
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelect(server) }
-                                .padding(vertical = 12.dp),
-                        ) {
-                            Text(
-                                text = server.name,
-                                style = MaterialTheme.typography.titleSmall,
-                            )
-                            Text(
-                                text = "${server.host}:${server.port}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = null,
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(stringResource(R.string.close))
-            }
-        },
-    )
 }
 
 @Composable

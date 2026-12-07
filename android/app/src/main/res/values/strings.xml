@@ -24,10 +24,6 @@
     <string name="scan_camera_failed">The camera could not be started. Close other camera apps, then reopen the scanner; you can also enter the address manually.</string>
     <string name="open_settings">Open settings</string>
     <string name="scan_permission">Camera permission is required to scan the QR code.</string>
-    <string name="discover_button">Find PC on the network</string>
-    <string name="discover_title">PCs on the network</string>
-    <string name="discover_searching">Searching for PC Remote servers…</string>
-    <string name="discover_failed">Could not search this network. mDNS may be blocked by the Wi-Fi network; enter the address from the PC manually.</string>
     <string name="close">Close</string>
 
     <string name="control_title_fallback">PC</string>

@@ -24,10 +24,6 @@
     <string name="scan_camera_failed">Камера не запустилась. Закройте другие приложения с камерой и откройте сканер снова; адрес можно ввести вручную.</string>
     <string name="open_settings">Открыть настройки</string>
     <string name="scan_permission">Для сканирования QR-кода нужен доступ к камере.</string>
-    <string name="discover_button">Найти ПК в сети</string>
-    <string name="discover_title">ПК в сети</string>
-    <string name="discover_searching">Ищем серверы PC Remote…</string>
-    <string name="discover_failed">Не удалось выполнить поиск в этой сети. Возможно, mDNS заблокирован Wi-Fi; введите адрес с ПК вручную.</string>
     <string name="close">Закрыть</string>
 
     <string name="control_title_fallback">ПК</string>
