@@ -1,4 +1,4 @@
-/target
+/rust/target
 **/*.rs.bk
 
 # Android / Gradle
@@ -21,3 +21,8 @@ Thumbs.db
 logs/
 devices.json
 config.toml
+test-client-token.json
+rust/installer/output/
+android/keystore.properties
+*.jks
+*.keystore

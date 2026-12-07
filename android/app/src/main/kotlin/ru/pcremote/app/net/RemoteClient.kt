@@ -77,6 +77,15 @@ class RemoteClient(
             return
         }
 
+        val request = try {
+            Request.Builder().url(url).build()
+        } catch (err: IllegalArgumentException) {
+            _state.value = ConnectionState.Failed(
+                ConnectionFailure.InvalidAddress(err.message ?: "invalid address"),
+            )
+            return
+        }
+
         val client = httpClient ?: try {
             pinnedClients.get(config.fingerprint)
         } catch (_: IllegalArgumentException) {
@@ -94,7 +103,6 @@ class RemoteClient(
         previous?.cancel()
 
         _state.value = ConnectionState.Connecting
-        val request = Request.Builder().url(url).build()
         val created = client.newWebSocket(
             request,
             Listener(gen, deviceId.trim(), auth),

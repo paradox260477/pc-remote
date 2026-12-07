@@ -2,7 +2,13 @@ package ru.pcremote.app.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -49,6 +55,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import ru.pcremote.app.R
 
+private fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 /** Modal camera preview that reports the first scanned QR code. */
 @Composable
 fun QrScannerDialog(
@@ -62,12 +74,17 @@ fun QrScannerDialog(
                 PackageManager.PERMISSION_GRANTED,
         )
     }
+    var asked by remember { mutableStateOf(false) }
+    var cameraFailed by remember { mutableStateOf(false) }
     val permission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { allowed -> granted = allowed }
 
     LaunchedEffect(Unit) {
-        if (!granted) permission.launch(Manifest.permission.CAMERA)
+        if (!granted) {
+            asked = true
+            permission.launch(Manifest.permission.CAMERA)
+        }
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -84,12 +101,13 @@ fun QrScannerDialog(
                     text = stringResource(R.string.scan_title),
                     style = MaterialTheme.typography.titleMedium,
                 )
-                if (granted) {
+                if (granted && !cameraFailed) {
                     CameraPreview(
                         modifier = Modifier
                             .fillMaxWidth()
                             .aspectRatio(1f),
                         onCode = onResult,
+                        onError = { cameraFailed = true },
                     )
                     Text(
                         text = stringResource(R.string.scan_hint),
@@ -98,9 +116,24 @@ fun QrScannerDialog(
                     )
                 } else {
                     Text(
-                        text = stringResource(R.string.scan_permission),
+                        text = stringResource(
+                            if (cameraFailed) R.string.scan_camera_failed else R.string.scan_permission,
+                        ),
                         style = MaterialTheme.typography.bodyMedium,
                     )
+                    if (asked && !cameraFailed) {
+                        TextButton(
+                            onClick = {
+                                val intent = Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", context.packageName, null),
+                                )
+                                context.findActivity()?.startActivity(intent)
+                            },
+                        ) {
+                            Text(stringResource(R.string.open_settings))
+                        }
+                    }
                 }
                 TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
                     Icon(
@@ -120,7 +153,11 @@ fun QrScannerDialog(
 @SuppressLint("UnsafeOptInUsageError")
 @OptIn(ExperimentalGetImage::class)
 @Composable
-private fun CameraPreview(modifier: Modifier, onCode: (String) -> Unit) {
+private fun CameraPreview(
+    modifier: Modifier,
+    onCode: (String) -> Unit,
+    onError: () -> Unit,
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val reported = remember { AtomicBoolean(false) }
@@ -146,39 +183,46 @@ private fun CameraPreview(modifier: Modifier, onCode: (String) -> Unit) {
             val previewView = PreviewView(ctx)
             val providerFuture = ProcessCameraProvider.getInstance(ctx)
             providerFuture.addListener({
-                val provider = providerFuture.get()
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(previewView.surfaceProvider)
-                }
-                val analysis = ImageAnalysis.Builder()
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build()
-                analysis.setAnalyzer(executor) { imageProxy ->
-                    val mediaImage = imageProxy.image
-                    if (mediaImage == null || reported.get()) {
-                        imageProxy.close()
-                        return@setAnalyzer
+                runCatching {
+                    val provider = providerFuture.get()
+                    val preview = Preview.Builder().build().also {
+                        it.setSurfaceProvider(previewView.surfaceProvider)
                     }
-                    val image = InputImage.fromMediaImage(
-                        mediaImage,
-                        imageProxy.imageInfo.rotationDegrees,
-                    )
-                    scanner.process(image)
-                        .addOnSuccessListener { barcodes ->
-                            val value = barcodes.firstNotNullOfOrNull { it.rawValue }
-                            if (value != null && reported.compareAndSet(false, true)) {
-                                onCode(value)
-                            }
+                    val analysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+                    analysis.setAnalyzer(executor) { imageProxy ->
+                        val mediaImage = imageProxy.image
+                        if (mediaImage == null || reported.get()) {
+                            imageProxy.close()
+                            return@setAnalyzer
                         }
-                        .addOnCompleteListener { imageProxy.close() }
+                        val image = InputImage.fromMediaImage(
+                            mediaImage,
+                            imageProxy.imageInfo.rotationDegrees,
+                        )
+                        scanner.process(image)
+                            .addOnSuccessListener { barcodes ->
+                                val value = barcodes.firstNotNullOfOrNull { it.rawValue }
+                                if (value != null && reported.compareAndSet(false, true)) {
+                                    onCode(value)
+                                }
+                            }
+                            .addOnCompleteListener { imageProxy.close() }
+                    }
+                    provider.unbindAll()
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview,
+                        analysis,
+                    )
+                }.onFailure { err ->
+                    // No back camera, a camera already in use, or a broken
+                    // provider: show an explanation instead of a black frame.
+                    android.util.Log.w("QrScanner", "camera preview failed", err)
+                    onError()
                 }
-                provider.unbindAll()
-                provider.bindToLifecycle(
-                    lifecycleOwner,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
-                    preview,
-                    analysis,
-                )
             }, ContextCompat.getMainExecutor(ctx))
             previewView
         },

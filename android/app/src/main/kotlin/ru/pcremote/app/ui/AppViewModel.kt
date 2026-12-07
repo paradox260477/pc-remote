@@ -61,7 +61,6 @@ data class ReconnectState(val attempt: Int)
 enum class InputError {
     Host,
     Port,
-    Token,
     Fingerprint,
 }
 
@@ -101,6 +100,11 @@ class AppViewModel(
 
     /** Connection a retry loop may reopen; `null` while pairing or after cancel. */
     private var session: Session? = null
+
+    /** Host/fingerprint of a scan that has not produced a token yet. The saved
+     * pairing stays untouched until `paired`, so a wrong or expired QR cannot
+     * wipe a working token. */
+    private var pendingPairing: ConnectionSettings? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
     private val backoff = ReconnectBackoff()
@@ -167,15 +171,20 @@ class AppViewModel(
         }
     }
 
-    /** Validates the form, persists it and starts the connection. */
-    fun connect(host: String, portText: String, token: String) {
+    /**
+     * Validates the address, then reconnects with the token and certificate
+     * fingerprint saved by QR pairing.
+     */
+    fun connect(host: String, portText: String) {
         val port = portText.trim().toIntOrNull()
-        val fingerprint = normalizeFingerprint(_ui.value.settings.fingerprint)
+        val saved = _ui.value.settings
+        val fingerprint = normalizeFingerprint(saved.fingerprint)
+        val token = saved.token
         val inputError = when {
             host.isBlank() -> InputError.Host
             port == null || port !in 1..65535 -> InputError.Port
-            token.isBlank() -> InputError.Token
-            !isFingerprint(fingerprint) -> InputError.Fingerprint
+            // Both come from the pairing QR: without them the user has to scan it.
+            token.isBlank() || !isFingerprint(fingerprint) -> InputError.Fingerprint
             else -> null
         }
         if (inputError != null) {
@@ -183,7 +192,7 @@ class AppViewModel(
             return
         }
 
-        val settings = ConnectionSettings(
+        val settings = saved.copy(
             host = host.trim(),
             port = port!!,
             token = token.trim(),
@@ -197,6 +206,7 @@ class AppViewModel(
         }
 
         lastSentVolume = null
+        pendingPairing = null
         _ui.update { it.copy(settings = settings) }
         viewModelScope.launch {
             settingsRepository.save(settings)
@@ -225,10 +235,9 @@ class AppViewModel(
             token = "",
             fingerprint = fingerprint,
         )
-        _ui.update { it.copy(settings = settings) }
+        // Keep the old settings until the server confirms the scan.
+        pendingPairing = settings
         viewModelScope.launch {
-            // Host and fingerprint are persisted only once `paired` arrives, so
-            // a failed scan does not wipe the token of a working pairing.
             val id = deviceId ?: settingsRepository.deviceId().also { deviceId = it }
             remote.pair(
                 ConnectionConfig(
@@ -245,6 +254,7 @@ class AppViewModel(
 
     fun disconnect() {
         lastSentVolume = null
+        pendingPairing = null
         stopSession()
         remote.disconnect()
     }
@@ -266,6 +276,10 @@ class AppViewModel(
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectAttempt = 0
+        pendingPairing = null
+        // The new socket has not seen a volume value yet; without this reset
+        // the first slider move to the same value would not be sent.
+        lastSentVolume = null
         session = Session(config, deviceId)
         _ui.update { it.copy(autoStarting = auto, reconnecting = null) }
         remote.connect(config, deviceId)
@@ -290,6 +304,8 @@ class AppViewModel(
             reconnectAttempt += 1
         } else {
             reconnectAttempt = 0
+            // A failed pairing must not leave a half-applied QR around.
+            pendingPairing = null
         }
         _ui.update {
             it.copy(
@@ -313,6 +329,7 @@ class AppViewModel(
             // A manual connect or a cancel during the wait replaces the session
             // and must win over this pending retry.
             if (session !== active) return@launch
+            lastSentVolume = null
             remote.connect(active.config, active.deviceId)
         }
     }
@@ -410,7 +427,9 @@ class AppViewModel(
             }
 
             is ServerMessage.Paired -> {
-                val settings = _ui.value.settings.copy(token = message.token)
+                val settings = (pendingPairing ?: _ui.value.settings)
+                    .copy(token = message.token)
+                pendingPairing = null
                 _ui.update { it.copy(settings = settings) }
                 // The token is now durable, so a dropped socket can be reopened.
                 deviceId?.let { id ->

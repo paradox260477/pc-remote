@@ -8,7 +8,7 @@ use platform::mock::{MockCall, MockPlatform};
 use platform::{Platform, PlatformHandle};
 use protocol::{
     Action, Button, ClientMsg, ErrorCode, MediaKey, PowerAction, ServerMsg, CLOSE_OVERLOADED,
-    CLOSE_UNAUTHORIZED, PROTOCOL_VERSION,
+    CLOSE_RATE_LIMITED, CLOSE_UNAUTHORIZED, PROTOCOL_VERSION,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -265,6 +265,54 @@ async fn pair_with_unknown_code_is_unauthorized() {
         other => panic!("expected unauthorized, got {other:?}"),
     }
     expect_close_code(&mut ws, CLOSE_UNAUTHORIZED).await;
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
+#[tokio::test]
+async fn pairing_is_rate_limited_per_address() {
+    let fixture = start().await;
+    let code = fixture.state.pairing.open();
+
+    for _ in 0..3 {
+        let mut ws = connect(&fixture).await;
+        send(
+            &mut ws,
+            &ClientMsg::Pair {
+                ver: PROTOCOL_VERSION,
+                device_id: "fresh-device".into(),
+                device_name: "Pixel".into(),
+                code: "00000000".into(),
+            },
+        )
+        .await;
+        match recv(&mut ws).await {
+            ServerMsg::Error { code, .. } => assert_eq!(code, ErrorCode::Unauthorized),
+            other => panic!("expected unauthorized, got {other:?}"),
+        }
+        expect_close_code(&mut ws, CLOSE_UNAUTHORIZED).await;
+    }
+
+    // Even the right code is refused while this address is blocked.
+    let mut blocked = connect(&fixture).await;
+    send(
+        &mut blocked,
+        &ClientMsg::Pair {
+            ver: PROTOCOL_VERSION,
+            device_id: "fresh-device".into(),
+            device_name: "Pixel".into(),
+            code,
+        },
+    )
+    .await;
+    match recv(&mut blocked).await {
+        ServerMsg::Error { code, .. } => assert_eq!(code, ErrorCode::RateLimited),
+        other => panic!("expected rate_limited, got {other:?}"),
+    }
+    expect_close_code(&mut blocked, CLOSE_RATE_LIMITED).await;
+    assert!(
+        fixture.state.pairing.is_open(),
+        "block must not consume the code"
+    );
     let _ = std::fs::remove_dir_all(&fixture.data_dir);
 }
 

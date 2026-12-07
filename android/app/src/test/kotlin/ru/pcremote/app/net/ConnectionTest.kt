@@ -42,6 +42,13 @@ class ConnectionTest {
     }
 
     @Test
+    fun `hosts OkHttp cannot parse are rejected before a socket opens`() {
+        assertThrows<IllegalArgumentException> { buildWebSocketUrl("bad host", 47800) }
+        assertThrows<IllegalArgumentException> { buildWebSocketUrl("host?x=1", 47800) }
+        assertThrows<IllegalArgumentException> { buildWebSocketUrl("host#fragment", 47800) }
+    }
+
+    @Test
     fun `blank host and bad port are rejected`() {
         assertThrows<IllegalArgumentException> { buildWebSocketUrl(" ", 47800) }
         assertThrows<IllegalArgumentException> { buildWebSocketUrl("host", 0) }

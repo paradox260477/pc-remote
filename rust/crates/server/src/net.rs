@@ -5,7 +5,7 @@ use crate::state::ServerState;
 use crate::tls::TlsIdentity;
 use anyhow::Context;
 use futures_util::SinkExt;
-use protocol::{CLOSE_OVERLOADED, MAX_SESSIONS};
+use protocol::{CLOSE_OVERLOADED, MAX_SESSIONS, WS_HANDSHAKE_TIMEOUT};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +20,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// TLS handshakes must not hold a connection forever.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections that are still in setup. This is deliberately larger than the
+/// session limit: it absorbs short bursts without letting stalled handshakes
+/// take the slots a real client needs.
+const MAX_PENDING_HANDSHAKES: usize = 16;
 
 /// Binds the configured address, wraps connections in TLS and serves.
 pub async fn run(state: Arc<ServerState>, tls: TlsIdentity) -> anyhow::Result<()> {
@@ -54,17 +58,19 @@ async fn serve_inner(
     state: Arc<ServerState>,
     acceptor: Option<TlsAcceptor>,
 ) -> anyhow::Result<()> {
-    // Slots are taken only by connections that completed the TLS handshake.
-    // Charging them earlier let a few idle or slow TCP connections fill every
-    // slot for the whole handshake timeout and lock out a real client with
-    // `4503 too many sessions`.
+    // Two separate budgets:
+    // - `pending` covers TLS/WebSocket/`hello` setup, so a stalled handshake
+    //   cannot take a session slot and lock out a real client;
+    // - `sessions` is taken only after successful authentication.
     let sessions = Arc::new(Semaphore::new(MAX_SESSIONS));
+    let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
 
     loop {
         let (stream, peer) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let state = Arc::clone(&state);
         let sessions = Arc::clone(&sessions);
+        let pending = Arc::clone(&pending);
         let acceptor = acceptor.clone();
 
         tokio::spawn(async move {
@@ -82,32 +88,34 @@ async fn serve_inner(
                             return;
                         }
                     };
-                    serve_session(stream, peer, state, sessions).await;
+                    serve_session(stream, peer, state, sessions, pending).await;
                 }
-                None => serve_session(stream, peer, state, sessions).await,
+                None => serve_session(stream, peer, state, sessions, pending).await,
             }
         });
     }
 }
 
-/// Serves one handshake-complete connection under the session limit.
+/// Serves one handshake-complete connection under the pending/session limits.
 ///
-/// The permit lives until the session ends, so a slot is free again as soon
-/// as the socket closes; a connection refused here got no slot at all.
+/// The pending permit is handed to the session handler and released after
+/// authentication, so a client that never finishes the WebSocket upgrade or
+/// `hello` cannot occupy a real session slot.
 async fn serve_session<S>(
     stream: S,
     peer: SocketAddr,
     state: Arc<ServerState>,
     sessions: Arc<Semaphore>,
+    pending: Arc<Semaphore>,
 ) where
     S: session::Transport + 'static,
 {
-    let Ok(_permit) = sessions.try_acquire_owned() else {
-        tracing::warn!(%peer, "rejecting connection: session limit reached");
+    let Ok(pending_permit) = pending.try_acquire_owned() else {
+        tracing::warn!(%peer, "rejecting connection: too many handshakes in progress");
         reject_ws(stream).await;
         return;
     };
-    if let Err(err) = session::handle(stream, peer, state).await {
+    if let Err(err) = session::handle(stream, peer, state, sessions, pending_permit).await {
         tracing::debug!(%peer, %err, "connection ended with error");
     }
 }
@@ -116,7 +124,14 @@ async fn reject_ws<S>(stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+    // The rejection itself must not wait forever on a client that never sends
+    // an upgrade request.
+    let Ok(Ok(mut ws)) = timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::accept_async(stream),
+    )
+    .await
+    else {
         return;
     };
     let frame = CloseFrame {

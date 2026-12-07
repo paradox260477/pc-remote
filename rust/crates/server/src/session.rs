@@ -1,5 +1,6 @@
 //! One WebSocket connection: handshake, dispatch loop, keepalive, cleanup.
 
+use crate::pairing::RedeemOutcome;
 use crate::rate_limit::RateLimiter;
 use crate::state::ServerState;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -7,16 +8,18 @@ use futures_util::{Sink, SinkExt, StreamExt};
 use platform::{PlatformError, VolumeState};
 use protocol::{
     parse_client_msg, Action, Button, ClientMsg, ErrorCode, PowerAction, ServerMsg,
-    ValidationError, AUTH_FAILURE_DELAY, CLOSE_TOO_BIG, CLOSE_UNAUTHORIZED,
-    CLOSE_UNSUPPORTED_VERSION, DISPLAY_OFF_MOUSE_IGNORE, HANDSHAKE_TIMEOUT, MAX_MESSAGE_SIZE,
-    PING_INTERVAL, PONG_TIMEOUT, PROTOCOL_VERSION, STATE_DEBOUNCE,
+    ValidationError, AUTH_FAILURE_DELAY, CLOSE_OVERLOADED, CLOSE_RATE_LIMITED, CLOSE_TOO_BIG,
+    CLOSE_UNAUTHORIZED, CLOSE_UNSUPPORTED_VERSION, DISPLAY_OFF_MOUSE_IGNORE, HANDSHAKE_TIMEOUT,
+    MAX_MESSAGE_SIZE, PING_INTERVAL, PONG_TIMEOUT, PROTOCOL_VERSION, STATE_DEBOUNCE,
+    WS_HANDSHAKE_TIMEOUT,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::time::{sleep, sleep_until, Instant as TokioInstant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{sleep, sleep_until, timeout, Instant as TokioInstant};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
@@ -32,7 +35,18 @@ type SinkOf = SplitSink<Ws, Message>;
 type StreamOf = SplitStream<Ws>;
 
 /// Handles one client connection. Errors are connection-local.
-pub async fn handle<S>(stream: S, peer: SocketAddr, state: Arc<ServerState>) -> anyhow::Result<()>
+///
+/// `pending` bounds connections that are still in TLS/WebSocket/`hello`
+/// setup; it is released as soon as authentication succeeds or the connection
+/// ends. `sessions` is the real session limit and is taken only after a
+/// successful `hello`/`pair`, so stalled upgrades cannot lock out clients.
+pub async fn handle<S>(
+    stream: S,
+    peer: SocketAddr,
+    state: Arc<ServerState>,
+    sessions: Arc<Semaphore>,
+    pending: OwnedSemaphorePermit,
+) -> anyhow::Result<()>
 where
     S: Transport + 'static,
 {
@@ -41,10 +55,22 @@ where
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_SIZE))
         .max_frame_size(Some(MAX_MESSAGE_SIZE));
-    let mut ws = accept_async_with_config(stream, Some(ws_config)).await?;
+    let mut ws = match timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        accept_async_with_config(stream, Some(ws_config)),
+    )
+    .await
+    {
+        Ok(Ok(ws)) => ws,
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => {
+            tracing::debug!(%peer, "websocket upgrade timed out");
+            return Ok(());
+        }
+    };
 
-    let auth = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut ws, &state)).await;
-    match auth {
+    let auth = timeout(HANDSHAKE_TIMEOUT, authenticate(&mut ws, &state, peer)).await;
+    let auth = match auth {
         Err(_) => {
             tracing::info!(%peer, "handshake timed out");
             close_with(&mut ws, CLOSE_UNAUTHORIZED, "handshake timeout").await;
@@ -55,10 +81,21 @@ where
             close_with(&mut ws, code, "authentication failed").await;
             return Ok(());
         }
-        Ok(Ok(auth)) => {
-            tracing::info!(%peer, device_id = %auth.device_id, "device authenticated");
-        }
-    }
+        Ok(Ok(auth)) => auth,
+    };
+
+    // Only authenticated clients consume a real session slot.
+    let Ok(_permit) = sessions.try_acquire_owned() else {
+        tracing::warn!(%peer, "rejecting connection: session limit reached");
+        close_with(&mut ws, CLOSE_OVERLOADED, "too many sessions").await;
+        return Ok(());
+    };
+    drop(pending);
+
+    send_welcome_state(&mut ws, &state)
+        .await
+        .map_err(|_| anyhow::anyhow!("connection closed before welcome"))?;
+    tracing::info!(%peer, device_id = %auth.device_id, "device authenticated");
 
     let (sink, stream) = ws.split();
     let session = Session::new(state);
@@ -76,8 +113,12 @@ enum AuthError {
     Protocol(u16),
 }
 
-/// Reads the first `hello`/`pair`, authenticates and sends `welcome` + `state`.
-async fn handshake(ws: &mut Ws, state: &ServerState) -> Result<AuthOk, AuthError> {
+/// Reads the first `hello`/`pair` and authenticates the connection.
+async fn authenticate(
+    ws: &mut Ws,
+    state: &ServerState,
+    peer: SocketAddr,
+) -> Result<AuthOk, AuthError> {
     loop {
         let Some(incoming) = ws.next().await else {
             return Err(AuthError::Closed);
@@ -129,7 +170,6 @@ async fn handshake(ws: &mut Ws, state: &ServerState) -> Result<AuthOk, AuthError
                         if !state.auth.verify(&device_id, &token) {
                             return auth_failed(ws, "invalid token").await;
                         }
-                        send_welcome_state(ws, state).await?;
                         return Ok(AuthOk { device_id });
                     }
                     ClientMsg::Pair {
@@ -138,9 +178,25 @@ async fn handshake(ws: &mut Ws, state: &ServerState) -> Result<AuthOk, AuthError
                         code,
                         ..
                     } => {
-                        if !state.pairing.redeem(&code) {
-                            tracing::info!(device_id = %device_id, "pairing code rejected");
-                            return auth_failed(ws, "invalid or expired pairing code").await;
+                        match state.pairing.redeem(&code, peer.ip()) {
+                            RedeemOutcome::Accepted => {}
+                            RedeemOutcome::Rejected => {
+                                tracing::info!(device_id = %device_id, "pairing code rejected");
+                                return auth_failed(ws, "invalid or expired pairing code").await;
+                            }
+                            RedeemOutcome::RateLimited => {
+                                tracing::warn!(%peer, "pairing attempts rate limited");
+                                let _ = send_msg(
+                                    ws,
+                                    &ServerMsg::error(
+                                        ErrorCode::RateLimited,
+                                        "too many pairing attempts; try again later",
+                                        None,
+                                    ),
+                                )
+                                .await;
+                                return Err(AuthError::Protocol(CLOSE_RATE_LIMITED));
+                            }
                         }
                         let token = match state.auth.pair_device(&device_id, &device_name) {
                             Ok(token) => token,
@@ -162,7 +218,6 @@ async fn handshake(ws: &mut Ws, state: &ServerState) -> Result<AuthOk, AuthError
                         send_msg(ws, &ServerMsg::Paired { token })
                             .await
                             .map_err(|_| AuthError::Closed)?;
-                        send_welcome_state(ws, state).await?;
                         return Ok(AuthOk { device_id });
                     }
                     _ => {
@@ -339,10 +394,15 @@ impl Session {
             }
             self.keep_awake = true;
         } else {
-            self.keep_awake = false;
             if self.state.release_keep_awake() {
-                self.state.platform.set_keep_awake(false).await?;
+                if let Err(err) = self.state.platform.set_keep_awake(false).await {
+                    // Put the count back so cleanup retries instead of leaving
+                    // the PC unable to sleep for the rest of the process.
+                    self.state.acquire_keep_awake();
+                    return Err(err);
+                }
             }
+            self.keep_awake = false;
         }
         Ok(())
     }

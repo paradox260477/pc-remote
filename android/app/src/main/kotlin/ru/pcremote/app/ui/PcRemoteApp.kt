@@ -144,7 +144,6 @@ private fun UiEvent.text(context: Context): String = when (this) {
         when (error) {
             InputError.Host -> R.string.error_invalid_host
             InputError.Port -> R.string.error_invalid_port
-            InputError.Token -> R.string.error_invalid_token
             InputError.Fingerprint -> R.string.error_missing_fingerprint
         },
     )

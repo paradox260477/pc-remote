@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,14 @@ struct DeviceRecord {
     name: String,
     token_hash: String,
     paired_at: u64,
+}
+
+/// Public view of a paired device; the token hash stays private.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub name: String,
+    pub paired_at: u64,
 }
 
 /// Thread-safe registry backed by a JSON file.
@@ -83,6 +91,39 @@ impl DeviceStore {
             .expect("device store lock poisoned")
             .iter()
             .any(|record| record.device_id == device_id)
+    }
+
+    /// Snapshot of paired devices, without token hashes.
+    pub fn list(&self) -> Vec<DeviceInfo> {
+        self.records
+            .lock()
+            .expect("device store lock poisoned")
+            .iter()
+            .map(|record| DeviceInfo {
+                device_id: record.device_id.clone(),
+                name: record.name.clone(),
+                paired_at: record.paired_at,
+            })
+            .collect()
+    }
+
+    /// Removes one device. Returns whether it was present.
+    pub fn remove(&self, device_id: &str) -> Result<bool> {
+        let mut records = self.records.lock().expect("device store lock poisoned");
+        let before = records.len();
+        records.retain(|record| record.device_id != device_id);
+        let removed = records.len() != before;
+        if removed {
+            self.save(&records)?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes every paired device, revoking all tokens.
+    pub fn remove_all(&self) -> Result<()> {
+        let mut records = self.records.lock().expect("device store lock poisoned");
+        records.clear();
+        self.save(&records)
     }
 
     /// Number of paired devices.
@@ -184,14 +225,6 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Ensures the parent directory exists for tests and callers that build paths.
-pub fn ensure_parent(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +273,44 @@ mod tests {
         let json = fs::read_to_string(path).unwrap();
         assert!(!json.contains(&token));
         assert!(json.contains(&hash_token(&token)));
+    }
+
+    #[test]
+    fn a_device_can_be_removed_and_stays_removed_after_reload() {
+        let (store, path) = temp_store();
+        store.upsert("device-1", "Pixel").unwrap();
+        let token = store.upsert("device-2", "Tablet").unwrap();
+
+        assert!(store.remove("device-1").unwrap());
+        assert!(!store.remove("device-1").unwrap());
+        assert_eq!(store.len(), 1);
+        assert!(store.verify("device-2", &token));
+
+        let reloaded = DeviceStore::load(&path).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded.list()[0].device_id, "device-2");
+    }
+
+    #[test]
+    fn remove_all_revokes_every_token() {
+        let (store, path) = temp_store();
+        let token = store.upsert("device-1", "Pixel").unwrap();
+        store.upsert("device-2", "Tablet").unwrap();
+
+        store.remove_all().unwrap();
+        assert!(store.is_empty());
+        assert!(!store.verify("device-1", &token));
+        assert!(DeviceStore::load(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_contains_names_but_never_hashes() {
+        let (store, _) = temp_store();
+        store.upsert("device-1", "Pixel 9").unwrap();
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].device_id, "device-1");
+        assert_eq!(listed[0].name, "Pixel 9");
     }
 
     #[test]

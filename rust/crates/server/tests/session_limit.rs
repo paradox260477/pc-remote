@@ -221,6 +221,40 @@ async fn slow_tls_handshakes_do_not_take_session_slots() {
     let _ = std::fs::remove_dir_all(&fixture.data_dir);
 }
 
+/// A client that completes TLS but never sends the WebSocket upgrade must not
+/// take a session slot: four such sockets used to lock every real client out
+/// with `4503 too many sessions` forever.
+#[tokio::test]
+async fn stalled_websocket_upgrades_do_not_take_session_slots() {
+    let fixture = start().await;
+
+    let mut stalled = Vec::new();
+    for _ in 0..MAX_SESSIONS {
+        let tcp = TcpStream::connect(fixture.addr).await.expect("connect");
+        let connector = TlsConnector::from(client_config());
+        let name = ServerName::try_from("127.0.0.1").unwrap().to_owned();
+        let tls = timeout(Duration::from_secs(5), connector.connect(name, tcp))
+            .await
+            .expect("TLS handshake timed out")
+            .expect("TLS handshake");
+        stalled.push(tls);
+    }
+    sleep(Duration::from_millis(300)).await;
+
+    let mut ws = connect(&fixture).await;
+    match recv(&mut ws).await {
+        ServerMsg::Welcome { ver, .. } => assert_eq!(ver, PROTOCOL_VERSION),
+        other => panic!("a real client must not be rejected, got {other:?}"),
+    }
+    match recv(&mut ws).await {
+        ServerMsg::State { .. } => {}
+        other => panic!("expected the initial state, got {other:?}"),
+    }
+
+    drop(stalled);
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
 /// The limit still applies to established sessions.
 #[tokio::test]
 async fn the_session_limit_still_rejects_one_client_too_many() {

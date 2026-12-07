@@ -44,26 +44,25 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import ru.pcremote.app.R
 import ru.pcremote.app.net.ConnectionState
 import ru.pcremote.app.net.DiscoveredServer
+import ru.pcremote.app.net.DiscoveryUpdate
 import ru.pcremote.app.net.MdnsDiscovery
 import ru.pcremote.app.net.PairingInfo
 import ru.pcremote.app.net.parsePairingUri
 
-/** Asks for the PC address and token, then starts the connection. */
+/** Asks for the PC address, then starts the connection with the saved pairing. */
 @Composable
 fun ConnectScreen(
     state: UiState,
     modifier: Modifier = Modifier,
-    onConnect: (host: String, port: String, token: String) -> Unit,
+    onConnect: (host: String, port: String) -> Unit,
     onPair: (PairingInfo) -> Unit,
 ) {
     var host by rememberSaveable(state.settings) { mutableStateOf(state.settings.host) }
     var port by rememberSaveable(state.settings) { mutableStateOf(state.settings.port.toString()) }
-    var token by rememberSaveable(state.settings) { mutableStateOf(state.settings.token) }
     var scanning by remember { mutableStateOf(false) }
     var discovering by remember { mutableStateOf(false) }
     var invalidQr by remember { mutableStateOf(false) }
@@ -72,7 +71,7 @@ fun ConnectScreen(
 
     fun submit() {
         focusManager.clearFocus()
-        onConnect(host, port, token)
+        onConnect(host, port)
     }
 
     Column(
@@ -150,8 +149,9 @@ fun ConnectScreen(
                 enabled = !connecting,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Number,
-                    imeAction = ImeAction.Next,
+                    imeAction = ImeAction.Done,
                 ),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
             )
             Spacer(modifier = Modifier.width(16.dp))
             Text(
@@ -160,21 +160,6 @@ fun ConnectScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-
-        OutlinedTextField(
-            value = token,
-            onValueChange = { token = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text(stringResource(R.string.token_label)) },
-            singleLine = true,
-            enabled = !connecting,
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Password,
-                imeAction = ImeAction.Done,
-            ),
-            keyboardActions = KeyboardActions(onDone = { submit() }),
-        )
 
         if (state.connection is ConnectionState.Failed) {
             ErrorCard(
@@ -263,9 +248,18 @@ private fun DiscoverDialog(
     val context = LocalContext.current
     val discovery = remember(context) { MdnsDiscovery(context) }
     var servers by remember { mutableStateOf(emptyList<DiscoveredServer>()) }
+    var unavailable by remember { mutableStateOf(false) }
 
     LaunchedEffect(discovery) {
-        discovery.discover().collect { servers = it }
+        discovery.discover().collect { update ->
+            when (update) {
+                is DiscoveryUpdate.Servers -> {
+                    servers = update.servers
+                    unavailable = false
+                }
+                DiscoveryUpdate.Unavailable -> unavailable = true
+            }
+        }
     }
 
     AlertDialog(
@@ -278,7 +272,9 @@ private fun DiscoverDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                if (servers.isEmpty()) {
+                if (unavailable) {
+                    ErrorCard(text = stringResource(R.string.discover_failed))
+                } else if (servers.isEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(
                             modifier = Modifier.width(18.dp),

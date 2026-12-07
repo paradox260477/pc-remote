@@ -60,6 +60,8 @@ mod imp {
     const WIDTH: i32 = 420;
     const QR_Y: i32 = 56;
     const QR_TARGET: u32 = 280;
+    const TRAY_TIP: &str = "PC Remote — сопряжение телефона";
+    const TASKBAR_CREATED_HANDLER_ID: usize = 0x10001;
 
     pub(super) fn run(
         state: Arc<ServerState>,
@@ -83,25 +85,25 @@ mod imp {
         title: nwg::Label,
         status: nwg::Label,
         address: nwg::Label,
-        code: nwg::Label,
         hint: nwg::Label,
         new_code_btn: nwg::Button,
         folder_btn: nwg::Button,
         hide_btn: nwg::Button,
-        tray: nwg::TrayNotification,
+        tray: RefCell<nwg::TrayNotification>,
         menu: nwg::Menu,
         item_show: nwg::MenuItem,
         item_new: nwg::MenuItem,
         item_folder: nwg::MenuItem,
         item_autostart: nwg::MenuItem,
+        item_unpair: nwg::MenuItem,
         item_exit: nwg::MenuItem,
         ticker: nwg::AnimationTimer,
         notice: nwg::Notice,
         icon: nwg::Icon,
         title_font: nwg::Font,
-        code_font: nwg::Font,
         bitmap: RefCell<Option<nwg::Bitmap>>,
         handler: RefCell<Option<nwg::EventHandler>>,
+        raw_handler: RefCell<Option<nwg::RawEventHandler>>,
         state: Arc<ServerState>,
         host: String,
         fingerprint: String,
@@ -125,7 +127,7 @@ mod imp {
             let scale = (QR_TARGET / (modules + pairing::QR_QUIET_ZONE * 2)).max(2);
             let side = pairing::qr_side(modules, scale) as i32;
             let below = QR_Y + side;
-            let height = below + 190;
+            let height = below + 154;
 
             let icon = build_icon(&state.config.data_dir)?;
 
@@ -144,12 +146,6 @@ mod imp {
                 .size(20)
                 .weight(700)
                 .build(&mut title_font)?;
-            let mut code_font = nwg::Font::default();
-            nwg::Font::builder()
-                .family("Consolas")
-                .size(22)
-                .weight(700)
-                .build(&mut code_font)?;
 
             let mut title = nwg::Label::default();
             nwg::Label::builder()
@@ -186,22 +182,12 @@ mod imp {
                 .size((WIDTH - 32, 20))
                 .build(&mut address)?;
 
-            let mut code = nwg::Label::default();
-            nwg::Label::builder()
-                .parent(&window)
-                .text("")
-                .font(Some(&code_font))
-                .h_align(nwg::HTextAlign::Center)
-                .position((16, below + 62))
-                .size((WIDTH - 32, 30))
-                .build(&mut code)?;
-
             let mut hint = nwg::Label::default();
             nwg::Label::builder()
                 .parent(&window)
                 .text("Откройте PC Remote на телефоне и отсканируйте код. Код одноразовый.")
                 .h_align(nwg::HTextAlign::Center)
-                .position((16, below + 98))
+                .position((16, below + 62))
                 .size((WIDTH - 32, 36))
                 .build(&mut hint)?;
 
@@ -209,7 +195,7 @@ mod imp {
             nwg::Button::builder()
                 .parent(&window)
                 .text("Новый код")
-                .position((16, below + 144))
+                .position((16, below + 108))
                 .size((128, 32))
                 .build(&mut new_code_btn)?;
 
@@ -217,7 +203,7 @@ mod imp {
             nwg::Button::builder()
                 .parent(&window)
                 .text("Папка данных")
-                .position((152, below + 144))
+                .position((152, below + 108))
                 .size((120, 32))
                 .build(&mut folder_btn)?;
 
@@ -225,16 +211,11 @@ mod imp {
             nwg::Button::builder()
                 .parent(&window)
                 .text("Свернуть в трей")
-                .position((280, below + 144))
+                .position((280, below + 108))
                 .size((124, 32))
                 .build(&mut hide_btn)?;
 
-            let mut tray = nwg::TrayNotification::default();
-            nwg::TrayNotification::builder()
-                .parent(&window)
-                .icon(Some(&icon))
-                .tip(Some("PC Remote — сопряжение телефона"))
-                .build(&mut tray)?;
+            let tray = build_tray(&window, &icon)?;
 
             let mut menu = nwg::Menu::default();
             nwg::Menu::builder()
@@ -273,6 +254,12 @@ mod imp {
                 .parent(&menu)
                 .build(&mut item_autostart)?;
 
+            let mut item_unpair = nwg::MenuItem::default();
+            nwg::MenuItem::builder()
+                .text("Отвязать все телефоны…")
+                .parent(&menu)
+                .build(&mut item_unpair)?;
+
             let mut ticker = nwg::AnimationTimer::default();
             nwg::AnimationTimer::builder()
                 .parent(&window)
@@ -304,25 +291,25 @@ mod imp {
                 title,
                 status,
                 address,
-                code,
                 hint,
                 new_code_btn,
                 folder_btn,
                 hide_btn,
-                tray,
+                tray: RefCell::new(tray),
                 menu,
                 item_show,
                 item_new,
                 item_folder,
                 item_autostart,
+                item_unpair,
                 item_exit,
                 ticker,
                 notice,
                 icon,
                 title_font,
-                code_font,
                 bitmap: RefCell::new(None),
                 handler: RefCell::new(None),
+                raw_handler: RefCell::new(None),
                 state,
                 host,
                 fingerprint,
@@ -339,12 +326,36 @@ mod imp {
                 });
             *ui.handler.borrow_mut() = Some(handler);
 
-            ui.address.set_text(&format!(
-                "{}:{} · сопряжено устройств: {}",
-                ui.host,
-                ui.state.config.port,
-                ui.state.auth.device_count()
-            ));
+            // Explorer destroys all tray icons when it restarts. Windows
+            // broadcasts TaskbarCreated to top-level windows so applications
+            // can register their icon again; native-windows-gui does not do
+            // this itself.
+            let tray_weak = Rc::downgrade(&ui);
+            let taskbar_created = taskbar_created_message();
+            if taskbar_created == 0 {
+                tracing::warn!("failed to register the TaskbarCreated window message");
+            } else {
+                match nwg::bind_raw_event_handler(
+                    &ui.window.handle,
+                    TASKBAR_CREATED_HANDLER_ID,
+                    move |_hwnd, msg, _wparam, _lparam| {
+                        if msg == taskbar_created {
+                            if let Some(ui) = tray_weak.upgrade() {
+                                ui.restore_tray();
+                            }
+                        }
+                        None
+                    },
+                ) {
+                    Ok(handler) => *ui.raw_handler.borrow_mut() = Some(handler),
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to watch for Explorer restarts")
+                    }
+                }
+            }
+
+            ui.address
+                .set_text(&format!("{}:{}", ui.host, ui.state.config.port));
             ui.toast("Сервер запущен. QR-код сопряжения — в меню трея.");
             Ok(ui)
         }
@@ -377,18 +388,20 @@ mod imp {
                         self.open_data_dir();
                     } else if handle == self.item_autostart.handle {
                         self.toggle_autostart();
+                    } else if handle == self.item_unpair.handle {
+                        self.unpair_all();
                     } else if handle == self.item_exit.handle {
                         self.exit();
                     }
                 }
                 E::OnContextMenu => {
-                    if handle == self.tray.handle {
+                    if handle == self.tray.borrow().handle {
                         let (x, y) = nwg::GlobalCursor::position();
                         self.menu.popup(x, y);
                     }
                 }
                 E::OnMousePress(nwg::MousePressEvent::MousePressLeftUp) => {
-                    if handle == self.tray.handle {
+                    if handle == self.tray.borrow().handle {
                         self.show_window();
                     }
                 }
@@ -421,6 +434,21 @@ mod imp {
             self.refresh();
         }
 
+        /// Re-adds the icon after Explorer has recreated the taskbar.
+        fn restore_tray(&self) {
+            // Delete the old notification before adding the new one: both use
+            // the same window and icon id, so NIM_ADD would fail while the old
+            // entry still exists.
+            *self.tray.borrow_mut() = nwg::TrayNotification::default();
+            match build_tray(&self.window, &self.icon) {
+                Ok(tray) => {
+                    *self.tray.borrow_mut() = tray;
+                    tracing::info!("tray icon restored after Explorer restart");
+                }
+                Err(err) => tracing::warn!(%err, "failed to restore the tray icon"),
+            }
+        }
+
         fn ensure_code(&self) {
             if self.state.pairing.status().is_none() {
                 self.state.pairing.open();
@@ -441,22 +469,16 @@ mod imp {
         }
 
         fn update_labels(&self) {
-            self.address.set_text(&format!(
-                "{}:{} · сопряжено устройств: {}",
-                self.host,
-                self.state.config.port,
-                self.state.auth.device_count()
-            ));
+            self.address
+                .set_text(&format!("{}:{}", self.host, self.state.config.port));
             match self.state.pairing.status() {
                 Some(status) => {
-                    self.code.set_text(&format!("Код: {}", status.code));
                     self.status.set_text(&format!(
                         "Ожидание телефона · код действует {}",
                         format_remaining(status.remaining)
                     ));
                 }
                 None => {
-                    self.code.set_text("—");
                     self.status.set_text("Код истёк — нажмите «Новый код».");
                 }
             }
@@ -525,9 +547,26 @@ mod imp {
             }
         }
 
+        /// Revokes every device token after an explicit confirmation.
+        fn unpair_all(&self) {
+            if !confirm_unpair_all() {
+                return;
+            }
+            match self.state.auth.remove_all_devices() {
+                Ok(()) => {
+                    self.toast("Все телефоны отвязаны. Новое подключение потребует QR-код.");
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to revoke paired devices");
+                    self.toast("Не удалось отвязать телефоны.");
+                }
+            }
+        }
+
         fn toast(&self, text: &str) {
             let flags = nwg::TrayNotificationFlags::INFO_ICON;
             self.tray
+                .borrow()
                 .show(text, Some("PC Remote"), Some(flags), Some(&self.icon));
         }
 
@@ -541,9 +580,63 @@ mod imp {
 
     impl Drop for Ui {
         fn drop(&mut self) {
+            if let Some(handler) = self.raw_handler.borrow_mut().take() {
+                let _ = nwg::unbind_raw_event_handler(&handler);
+            }
             if let Some(handler) = self.handler.borrow_mut().take() {
                 nwg::unbind_event_handler(&handler);
             }
+        }
+    }
+
+    fn build_tray(
+        window: &nwg::Window,
+        icon: &nwg::Icon,
+    ) -> Result<nwg::TrayNotification, nwg::NwgError> {
+        let mut tray = nwg::TrayNotification::default();
+        nwg::TrayNotification::builder()
+            .parent(window)
+            .icon(Some(icon))
+            .tip(Some(TRAY_TIP))
+            .build(&mut tray)?;
+        Ok(tray)
+    }
+
+    /// Returns the message Windows broadcasts to top-level windows after the
+    /// taskbar is recreated. Zero means registration failed.
+    fn taskbar_created_message() -> u32 {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+
+        let name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+    }
+
+    /// Native yes/no prompt; the tray window is not a parent, so the dialog is
+    /// top-level and cannot be hidden behind the tray.
+    fn confirm_unpair_all() -> bool {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDYES, MB_ICONWARNING, MB_YESNO,
+        };
+
+        fn wide(text: &str) -> Vec<u16> {
+            text.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        let title = wide("PC Remote");
+        let text = wide(
+            "Отвязать все телефоны?\n\nСохранённые токены будут удалены, и каждому телефону\nпотребуется заново отсканировать QR-код.",
+        );
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_YESNO | MB_ICONWARNING,
+            ) == IDYES
         }
     }
 

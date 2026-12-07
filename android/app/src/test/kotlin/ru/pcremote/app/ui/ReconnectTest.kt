@@ -173,6 +173,52 @@ class ReconnectTest {
     }
 
     @Test
+    fun `a failed pairing keeps the saved token and address`() = runTest(dispatcher) {
+        val repository = FakeSettings()
+        val vm = AppViewModel(repository, remote)
+        advanceUntilIdle()
+
+        vm.pair(
+            PairingInfo(
+                host = "192.168.1.99",
+                port = 47800,
+                fingerprint = FINGERPRINT.repeat(32),
+                code = "ABCD2345",
+            ),
+        )
+        advanceUntilIdle()
+        states.value = ConnectionState.Failed(ConnectionFailure.PairingRejected)
+        advanceUntilIdle()
+
+        assertEquals("secret-token", vm.ui.value.settings.token)
+        assertEquals("192.168.1.10", vm.ui.value.settings.host)
+        assertEquals("192.168.1.10", repository.settings.value.host)
+    }
+
+    @Test
+    fun `a successful pairing stores the scanned address and token`() = runTest(dispatcher) {
+        val repository = FakeSettings()
+        val vm = AppViewModel(repository, remote)
+        advanceUntilIdle()
+
+        vm.pair(
+            PairingInfo(
+                host = "192.168.1.99",
+                port = 47800,
+                fingerprint = FINGERPRINT.repeat(32),
+                code = "ABCD2345",
+            ),
+        )
+        runCurrent()
+        events.emit(ServerMessage.Paired("new-token"))
+        advanceUntilIdle()
+
+        assertEquals("new-token", vm.ui.value.settings.token)
+        assertEquals("192.168.1.99", vm.ui.value.settings.host)
+        assertEquals("new-token", repository.settings.value.token)
+    }
+
+    @Test
     fun `a pairing attempt never retries a spent code`() = runTest(dispatcher) {
         val vm = AppViewModel(FakeSettings(), remote)
         advanceUntilIdle()
@@ -181,7 +227,7 @@ class ReconnectTest {
                 host = "192.168.1.10",
                 port = 47800,
                 fingerprint = FINGERPRINT.repeat(32),
-                code = "123456",
+                code = "ABCD2345",
             ),
         )
         advanceUntilIdle()

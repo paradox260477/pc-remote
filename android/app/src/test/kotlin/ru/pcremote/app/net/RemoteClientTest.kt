@@ -229,6 +229,23 @@ class RemoteClientTest {
         }
     }
 
+    @Test
+    fun `an invalid host is a failure, not an uncaught exception`() = runBlocking {
+        val client = RemoteClient(OkHttpClient())
+        try {
+            client.connect(
+                ConnectionConfig("bad host", 47800, "token", secure = false),
+                "device-1",
+            )
+            val failed = withTimeout(5_000) {
+                client.state.first { it is ConnectionState.Failed }
+            } as ConnectionState.Failed
+            assertTrue(failed.reason is ConnectionFailure.InvalidAddress)
+        } finally {
+            client.disconnect()
+        }
+    }
+
     /**
      * MockWebServer waits up to five seconds for the WebSocket queue to drain.
      * A client-initiated close can outlast that grace period, which turns a

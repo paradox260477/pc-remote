@@ -4,9 +4,13 @@
 тачпад. Сервер — Rust (Windows), клиент — Kotlin/Android.
 
 - Протокол: [`docs/protocol.md`](docs/protocol.md)
-- Сервер: `crates/server` (бинарник `pc-remote-server`)
-- Клиент: `android/`
-- Отладочный CLI: `crates/test-client`
+- Сервер (Rust): `rust/` — workspace `rust/Cargo.toml`, бинарник `pc-remote-server`
+- Клиент (Android): `android/`
+- Отладочный CLI: `rust/crates/test-client`
+
+Структура репозитория: в корне две основные папки — `rust/` для Rust-сервера
+(крейты, ресурсы, installer) и `android/` для Kotlin-клиента; общая
+документация лежит в `docs/`.
 
 ## Статус этапов
 
@@ -25,20 +29,21 @@
 ## Сборка сервера
 
 ```powershell
+cd rust
 cargo build --release
 cargo test
 cargo fmt --check
-cargo clippy -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Бинарники: `target/release/pc-remote-server.exe`, `target/release/test-client.exe`.
+Бинарники: `rust/target/release/pc-remote-server.exe`, `rust/target/release/test-client.exe`.
 
 Сопряжение через CLI (отпечаток сервер печатает при старте и в QR-URI):
 
 ```powershell
-.\target\release\pc-remote-server.exe --pair
-.\target\release\test-client.exe --host 192.168.1.10 --fp <64-hex> pair --code <код> --name my-pc
-.\target\release\test-client.exe --host 192.168.1.10 --fp <64-hex> volume 40
+.\rust\target\release\pc-remote-server.exe --pair
+.\rust\target\release\test-client.exe --host 192.168.1.10 --fp <64-hex> pair --code <код> --name my-pc
+.\rust\target\release\test-client.exe --host 192.168.1.10 --fp <64-hex> volume 40
 ```
 
 ## Сборка Android
@@ -50,8 +55,10 @@ cd android
 .\gradlew assembleDebug
 ```
 
-Проверки: `.\gradlew test lint assembleDebug`. APK появится в
-`android/app/build/outputs/apk/debug/app-debug.apk`.
+Проверки: `.\gradlew test lint assembleDebug assembleRelease`. Debug APK появится в
+`android/app/build/outputs/apk/debug/app-debug.apk`. Release-сборка подписывается,
+только если рядом с `android/` лежит `keystore.properties` (см.
+[`docs/release.md`](docs/release.md#android-релиз)).
 
 Жестовые тесты тачпада (мультитач нельзя подать через adb) запускаются на
 подключённом устройстве:
@@ -71,13 +78,32 @@ cd android
 Без `--no-tray` сервер при старте сворачивается в системный трей, и всё
 сопряжение идёт через него:
 
-- левый клик по иконке или пункт «Показать QR-код» открывает окно с QR, адресом
-  `хост:порт` и текущим одноразовым кодом;
+- левый клик по иконке или пункт «Показать QR-код» открывает окно с QR-кодом
+  и адресом `хост:порт`; одноразовый код находится только внутри QR;
 - пока окно открыто, сервер держит код живым: истёкший или уже использованный
   код заменяется новым, поэтому сканировать можно в любой момент;
+- к серверу можно привязать несколько телефонов: каждый сканирует QR со своим
+  одноразовым кодом и получает собственный токен;
 - «Новый код» выпускает код заново, «Свернуть в трей» скрывает окно и
   закрывает окно сопряжения, «Выход» останавливает сервер;
-- правый клик по иконке открывает то же меню, плюс «Открыть папку данных».
+- «Отвязать все телефоны» удаляет все сохранённые токены после подтверждения:
+  потерянный телефон больше не сможет подключиться, остальным понадобится
+  новый QR-код;
+- правый клик по иконке открывает то же меню, плюс «Открыть папку данных»;
+- если Explorer перезапустится, сервер сам вернёт иконку в трей.
+
+Windows 11 по умолчанию может убрать новый значок в переполнение панели задач;
+если иконки не видно рядом с часами, проверьте её под кнопкой `^` или включите
+в «Параметры → Персонализация → Панель задач → Другие значки в углу панели
+задач».
+
+Список и отзыв токенов без трея:
+
+```powershell
+.\rust\target\release\pc-remote-server.exe --list-devices
+.\rust\target\release\pc-remote-server.exe --unpair <device-id>
+.\rust\target\release\pc-remote-server.exe --unpair all
+```
 
 `--pair` по-прежнему печатает QR в консоль, `--no-tray` запускает сервер без
 иконки (например, для службы или отладки).
@@ -94,9 +120,9 @@ cd android
 (без прав администратора, строка видна в Диспетчере задач → Автозагрузка):
 
 ```powershell
-.\target\release\pc-remote-server.exe --install-autostart            # с треем
-.\target\release\pc-remote-server.exe --install-autostart --no-tray  # без трея
-.\target\release\pc-remote-server.exe --remove-autostart
+.\rust\target\release\pc-remote-server.exe --install-autostart            # с треем
+.\rust\target\release\pc-remote-server.exe --install-autostart --no-tray  # без трея
+.\rust\target\release\pc-remote-server.exe --remove-autostart
 ```
 
 В меню трея то же самое делает пункт «Запускать при входе в Windows» (галочка
@@ -116,6 +142,12 @@ cd android
 В Android-приложении кнопка «Найти ПК в сети» на экране подключения показывает
 найденные серверы и подставляет адрес и порт в форму: удобно, если у ПК
 сменился IP. Сопряжение всё равно идёт через QR-код.
+
+Порт в QR постоянный (по умолчанию 47800), а IP — нет: DHCP может выдать
+другой адрес, телефон может переключиться на другую сеть, у ПК может быть
+несколько адаптеров. mDNS не заменяет сопряжение и не выдаёт токен; он лишь
+позволяет найти уже сопряжённый ПК по имени, когда старый адрес из QR перестал
+отвечать.
 
 ## Конфигурация сервера
 
@@ -137,7 +169,7 @@ log_level = "info"     # error, warn, info, debug, trace
 
 ## Логи и ошибки запуска
 
-- Консоль (если она есть) и `%APPDATA%\pc-remote\logs\pc-remote.log.ГГГГ-ММ-ДД`.
+- Консоль (если она есть) и `%APPDATA%\pc-remote\logs\pc-remote.ГГГГ-ММ-ДД.log`.
 - Ротация ежедневная, хранится 14 файлов; паники попадают в лог вместе с
   расположением в коде.
 - Если сервер запущен из автозапуска и упал до трея (например, порт занят другой

@@ -20,6 +20,14 @@ data class DiscoveredServer(
     val fingerprint: String,
 )
 
+/** Emitted while the mDNS browser is running. */
+sealed interface DiscoveryUpdate {
+    data class Servers(val servers: List<DiscoveredServer>) : DiscoveryUpdate
+
+    /** DNS-SD is unavailable on this device or failed to start. */
+    data object Unavailable : DiscoveryUpdate
+}
+
 /**
  * Finds PC Remote servers advertised over mDNS.
  *
@@ -28,9 +36,10 @@ data class DiscoveredServer(
  */
 class MdnsDiscovery(private val context: Context) {
 
-    fun discover(): Flow<List<DiscoveredServer>> = callbackFlow {
+    fun discover(): Flow<DiscoveryUpdate> = callbackFlow {
         val nsd = context.applicationContext.getSystemService(NsdManager::class.java)
         if (nsd == null) {
+            trySend(DiscoveryUpdate.Unavailable)
             close()
             return@callbackFlow
         }
@@ -45,7 +54,7 @@ class MdnsDiscovery(private val context: Context) {
         val resolving = HashSet<String>()
 
         fun publish() {
-            trySend(found.values.toList())
+            trySend(DiscoveryUpdate.Servers(found.values.toList()))
         }
 
         val listener = object : NsdManager.DiscoveryListener {
@@ -54,6 +63,7 @@ class MdnsDiscovery(private val context: Context) {
             override fun onDiscoveryStopped(serviceType: String) = Unit
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                trySend(DiscoveryUpdate.Unavailable)
                 close()
             }
 

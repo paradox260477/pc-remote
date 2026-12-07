@@ -24,6 +24,9 @@ pub const MAX_MOUSE_DELTA: i32 = 2000;
 /// Maximum length of a device name, characters.
 pub const MAX_DEVICE_NAME_LEN: usize = 64;
 
+/// Maximum length of a device id, characters. Pairing clients send a UUID.
+pub const MAX_DEVICE_ID_LEN: usize = 64;
+
 /// Maximum size of a clipboard payload in UTF-8 bytes, counting the escapes
 /// JSON adds. Measured in bytes, not characters: 1500 CJK characters take 4500
 /// bytes and 1500 emoji 6000, which overflowed [`MAX_MESSAGE_SIZE`]. The value
@@ -77,6 +80,8 @@ pub const CLOSE_OVERLOADED: u16 = 4503;
 
 /// Time allowed between opening the socket and sending `hello`/`pair`.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time allowed for the HTTP WebSocket upgrade after the TLS handshake.
+pub const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Lifetime of a pairing window / one-time code.
 pub const PAIRING_WINDOW: Duration = Duration::from_secs(120);
 /// Debounce for outbound `state` messages.
@@ -189,8 +194,23 @@ impl ClientMsg {
         }
 
         match self {
+            ClientMsg::Hello { device_id, .. } | ClientMsg::Pair { device_id, .. } => {
+                if device_id.is_empty()
+                    || device_id.chars().count() > MAX_DEVICE_ID_LEN
+                    || device_id.chars().any(char::is_control)
+                {
+                    return Err(ValidationError::InvalidDeviceId);
+                }
+            }
+            _ => {}
+        }
+
+        match self {
             ClientMsg::Pair { device_name, .. } => {
-                if device_name.is_empty() || device_name.chars().count() > MAX_DEVICE_NAME_LEN {
+                if device_name.is_empty()
+                    || device_name.chars().count() > MAX_DEVICE_NAME_LEN
+                    || device_name.chars().any(char::is_control)
+                {
                     return Err(ValidationError::InvalidDeviceName);
                 }
             }
@@ -386,8 +406,10 @@ fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
 pub enum ValidationError {
     #[error("unsupported protocol version {0}")]
     UnsupportedVersion(u8),
-    #[error("device name is empty or longer than {MAX_DEVICE_NAME_LEN} characters")]
+    #[error("device name is empty, has control characters, or is longer than {MAX_DEVICE_NAME_LEN} characters")]
     InvalidDeviceName,
+    #[error("device id is empty, has control characters, or is longer than {MAX_DEVICE_ID_LEN} characters")]
+    InvalidDeviceId,
     #[error("volume {0} is out of range 0..=100")]
     VolumeOutOfRange(u8),
     #[error("mouse delta exceeds +/-{MAX_MOUSE_DELTA}")]
@@ -788,6 +810,33 @@ mod tests {
         // Cut on a character boundary, never in the middle of a code point.
         assert!(fitted.chars().all(|c| c == '😀'));
         assert_eq!(fit_clipboard("short"), "short");
+    }
+
+    #[test]
+    fn device_fields_reject_control_characters_and_overlong_ids() {
+        let hello = |id: &str| ClientMsg::Hello {
+            ver: 1,
+            device_id: id.to_owned(),
+            token: "t".into(),
+        };
+        assert_eq!(
+            hello("a\nb").validate(),
+            Err(ValidationError::InvalidDeviceId)
+        );
+        assert_eq!(
+            hello(&"a".repeat(MAX_DEVICE_ID_LEN + 1)).validate(),
+            Err(ValidationError::InvalidDeviceId)
+        );
+        assert_eq!(
+            ClientMsg::Pair {
+                ver: 1,
+                device_id: "ok".into(),
+                device_name: "bad\u{7f}name".into(),
+                code: "ABCD2345".into(),
+            }
+            .validate(),
+            Err(ValidationError::InvalidDeviceName)
+        );
     }
 
     #[test]

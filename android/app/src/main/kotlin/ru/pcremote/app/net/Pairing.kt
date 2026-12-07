@@ -6,7 +6,7 @@ import java.net.URLDecoder
 /**
  * Contents of a `pcremote://pair` QR code shown by the server.
  *
- * `pcremote://pair?host=192.168.1.10&port=47800&fp=<sha256>&code=123456`
+ * `pcremote://pair?host=192.168.1.10&port=47800&fp=<sha256>&code=ABCD2345`
  */
 data class PairingInfo(
     val host: String,

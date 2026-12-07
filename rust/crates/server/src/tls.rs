@@ -7,7 +7,7 @@ use rustls::ServerConfig;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 use tokio_rustls::TlsAcceptor;
@@ -46,17 +46,25 @@ impl TlsIdentity {
         let key_path = data_dir.join("key.pem");
 
         let (certs, key) = if cert_path.exists() && key_path.exists() {
-            load_pem(&cert_path, &key_path)?
+            match load_pem(&cert_path, &key_path) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        path = %data_dir.display(),
+                        "TLS certificate or key is unreadable; generating a new certificate; paired phones must be paired again"
+                    );
+                    write_new_identity(data_dir, &cert_path, &key_path, server_name)?
+                }
+            }
         } else {
-            let generated = generate(server_name)?;
-            fs::create_dir_all(data_dir)
-                .with_context(|| format!("failed to create {}", data_dir.display()))?;
-            fs::write(&cert_path, &generated.cert_pem)
-                .with_context(|| format!("failed to write {}", cert_path.display()))?;
-            fs::write(&key_path, &generated.key_pem)
-                .with_context(|| format!("failed to write {}", key_path.display()))?;
-            tracing::info!(path = %data_dir.display(), "generated a self-signed TLS certificate");
-            (vec![generated.cert_der], generated.key_der)
+            if cert_path.exists() || key_path.exists() {
+                tracing::warn!(
+                    path = %data_dir.display(),
+                    "only one of cert.pem/key.pem exists; generating a new certificate; paired phones must be paired again"
+                );
+            }
+            write_new_identity(data_dir, &cert_path, &key_path, server_name)?
         };
 
         let fingerprint = fingerprint(&certs[0]);
@@ -77,6 +85,32 @@ struct Generated {
     key_pem: String,
     cert_der: CertificateDer<'static>,
     key_der: PrivateKeyDer<'static>,
+}
+
+/// Generates and stores a fresh certificate/key pair, replacing unusable files.
+fn write_new_identity(
+    data_dir: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+    server_name: &str,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let generated = generate(server_name)?;
+    fs::create_dir_all(data_dir)
+        .with_context(|| format!("failed to create {}", data_dir.display()))?;
+    write_synced(cert_path, generated.cert_pem.as_bytes())?;
+    write_synced(key_path, generated.key_pem.as_bytes())?;
+    tracing::info!(path = %data_dir.display(), "generated a self-signed TLS certificate");
+    Ok((vec![generated.cert_der], generated.key_der))
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file =
+        fs::File::create(path).with_context(|| format!("failed to create {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("failed to flush {}", path.display()))?;
+    Ok(())
 }
 
 fn generate(server_name: &str) -> Result<Generated> {
@@ -157,14 +191,11 @@ mod tests {
     use super::*;
 
     fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pc-remote-tls-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // A counter avoids collisions when two tests start within the same
+        // coarse Windows clock tick.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pc-remote-tls-{}-{seq}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -178,6 +209,19 @@ mod tests {
         assert!(dir.join("cert.pem").exists());
         assert!(dir.join("key.pem").exists());
 
+        let second = TlsIdentity::load_or_create(&dir, "test-pc").unwrap();
+        assert_eq!(first.fingerprint, second.fingerprint);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_tls_files_are_regenerated() {
+        let dir = temp_dir();
+        fs::write(dir.join("cert.pem"), "not a certificate").unwrap();
+        fs::write(dir.join("key.pem"), "not a private key").unwrap();
+
+        let first = TlsIdentity::load_or_create(&dir, "test-pc").expect("regenerate");
+        assert_eq!(first.fingerprint.len(), 64);
         let second = TlsIdentity::load_or_create(&dir, "test-pc").unwrap();
         assert_eq!(first.fingerprint, second.fingerprint);
         let _ = fs::remove_dir_all(dir);

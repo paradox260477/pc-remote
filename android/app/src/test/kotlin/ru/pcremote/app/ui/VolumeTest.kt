@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Test
 import ru.pcremote.app.data.ConnectionSettings
 import ru.pcremote.app.data.SettingsRepository
 import ru.pcremote.app.net.ClientCommand
+import ru.pcremote.app.net.ConnectionFailure
 import ru.pcremote.app.net.ConnectionState
 import ru.pcremote.app.net.RemoteClient
 import ru.pcremote.app.net.ServerMessage
@@ -110,6 +111,24 @@ class VolumeTest {
         advanceUntilIdle()
 
         assertEquals(listOf(42), sent)
+    }
+
+    @Test
+    fun `the same value is sent again after a reconnect`() = runTest(dispatcher) {
+        val vm = AppViewModel(VolumeSettings(), remote)
+        advanceUntilIdle()
+        vm.setVolume(42)
+        advanceUntilIdle()
+
+        states.value = ConnectionState.Failed(ConnectionFailure.Network)
+        runCurrent()
+        advanceTimeBy(1_001)
+        runCurrent()
+
+        // The new socket has seen no value, so the first move to 42 matters.
+        vm.setVolume(42)
+        advanceUntilIdle()
+        assertEquals(listOf(42, 42), sent)
     }
 
     @Test

@@ -55,8 +55,30 @@ const CF_UNICODETEXT: u32 = 13;
 /// platform thread read past the allocation.
 const MAX_CLIPBOARD_UNITS: usize = 64 * 1024;
 
+type VolumeCallback = Arc<dyn Fn(VolumeState) + Send + Sync>;
+
+/// The audio endpoint plus the callback that must be registered again if the
+/// endpoint is re-created after a device change or an audio-service restart.
+struct ControllerSlot {
+    controller: VolumeController,
+    callback: Option<VolumeCallback>,
+}
+
+impl ControllerSlot {
+    fn new(callback: Option<VolumeCallback>) -> ::windows::core::Result<Self> {
+        let mut controller = VolumeController::new()?;
+        if let Some(callback) = callback.clone() {
+            controller.register(callback)?;
+        }
+        Ok(Self {
+            controller,
+            callback,
+        })
+    }
+}
+
 thread_local! {
-    static CONTROLLER: RefCell<Option<VolumeController>> = const { RefCell::new(None) };
+    static CONTROLLER: RefCell<Option<ControllerSlot>> = const { RefCell::new(None) };
 }
 
 /// Initializes COM (MTA) for the calling thread. Must run on the platform
@@ -143,14 +165,8 @@ impl VolumeController {
         unsafe { self.volume.SetMute(on, std::ptr::null()) }
     }
 
-    fn register(
-        &mut self,
-        callback: Box<dyn Fn(VolumeState) + Send + Sync>,
-    ) -> ::windows::core::Result<()> {
-        let notifier: IAudioEndpointVolumeCallback = VolumeNotifier {
-            callback: Arc::from(callback),
-        }
-        .into();
+    fn register(&mut self, callback: VolumeCallback) -> ::windows::core::Result<()> {
+        let notifier: IAudioEndpointVolumeCallback = VolumeNotifier { callback }.into();
         unsafe { self.volume.RegisterControlChangeNotify(&notifier)? };
         self._notifier = Some(notifier);
         Ok(())
@@ -161,7 +177,7 @@ impl VolumeController {
 /// including changes made with hardware keys or the mixer UI.
 #[implement(IAudioEndpointVolumeCallback)]
 struct VolumeNotifier {
-    callback: Arc<dyn Fn(VolumeState) + Send + Sync>,
+    callback: VolumeCallback,
 }
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeNotifier_Impl {
@@ -192,17 +208,20 @@ fn with_controller<T>(
     CONTROLLER.with(|cell| {
         let mut guard = cell.borrow_mut();
         if guard.is_none() {
-            *guard = Some(VolumeController::new().map_err(map_win)?);
+            *guard = Some(ControllerSlot::new(None).map_err(map_win)?);
         }
 
-        let first = op(guard.as_mut().expect("controller initialized"));
+        let first = op(&mut guard.as_mut().expect("controller initialized").controller);
         match first {
             Ok(value) => Ok(value),
             Err(err) => {
                 tracing::warn!(%err, "audio endpoint call failed; re-acquiring");
+                // Keep the subscriber callback: without it, hardware-volume
+                // changes would stop reaching the phone until a restart.
+                let callback = guard.as_ref().and_then(|slot| slot.callback.clone());
                 *guard = None;
-                let mut fresh = VolumeController::new().map_err(map_win)?;
-                let second = op(&mut fresh);
+                let mut fresh = ControllerSlot::new(callback).map_err(map_win)?;
+                let second = op(&mut fresh.controller);
                 *guard = Some(fresh);
                 second.map_err(map_win)
             }
@@ -367,13 +386,15 @@ impl Platform for WindowsPlatform {
         CONTROLLER.with(|cell| {
             let mut guard = cell.borrow_mut();
             if guard.is_none() {
-                *guard = Some(VolumeController::new().map_err(map_win)?);
+                *guard = Some(ControllerSlot::new(None).map_err(map_win)?);
             }
-            guard
-                .as_mut()
-                .expect("controller initialized")
-                .register(callback)
-                .map_err(map_win)
+            let slot = guard.as_mut().expect("controller initialized");
+            let callback: VolumeCallback = Arc::from(callback);
+            slot.controller
+                .register(callback.clone())
+                .map_err(map_win)?;
+            slot.callback = Some(callback);
+            Ok(())
         })
     }
 }
@@ -455,8 +476,6 @@ fn read_clipboard_text() -> Result<String, PlatformError> {
 
 /// Replaces the clipboard with `text`. The caller owns the open clipboard.
 fn write_clipboard_text(text: &str) -> Result<(), PlatformError> {
-    unsafe { EmptyClipboard() }.map_err(map_win)?;
-
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * std::mem::size_of::<u16>();
     let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }.map_err(map_win)?;
@@ -470,6 +489,15 @@ fn write_clipboard_text(text: &str) -> Result<(), PlatformError> {
     unsafe {
         std::ptr::copy_nonoverlapping(wide.as_ptr(), pointer, wide.len());
         let _ = GlobalUnlock(memory);
+    }
+
+    // Clear only after the new block exists: a failed allocation must not
+    // destroy the current clipboard contents.
+    if let Err(err) = unsafe { EmptyClipboard() } {
+        unsafe {
+            let _ = GlobalFree(Some(memory));
+        }
+        return Err(map_win(err));
     }
 
     // On success the clipboard owns the block, so it must not be freed here.

@@ -13,7 +13,6 @@
     <string name="host_placeholder">192.168.1.10</string>
     <string name="port_label">Порт</string>
     <string name="port_hint">по умолчанию 47800</string>
-    <string name="token_label">Токен</string>
     <string name="connect_button">Подключиться</string>
     <string name="connecting">Подключение…</string>
     <string name="host_hint">Отсканируйте QR-код на сервере ПК или укажите адрес уже сопряжённого ПК.</string>
@@ -22,10 +21,13 @@
     <string name="scan_button">Сканировать QR-код</string>
     <string name="scan_title">Сопряжение с ПК</string>
     <string name="scan_hint">Наведите камеру на QR-код, показанный сервером ПК.</string>
+    <string name="scan_camera_failed">Камера не запустилась. Закройте другие приложения с камерой и откройте сканер снова; адрес можно ввести вручную.</string>
+    <string name="open_settings">Открыть настройки</string>
     <string name="scan_permission">Для сканирования QR-кода нужен доступ к камере.</string>
     <string name="discover_button">Найти ПК в сети</string>
     <string name="discover_title">ПК в сети</string>
     <string name="discover_searching">Ищем серверы PC Remote…</string>
+    <string name="discover_failed">Не удалось выполнить поиск в этой сети. Возможно, mDNS заблокирован Wi-Fi; введите адрес с ПК вручную.</string>
     <string name="close">Закрыть</string>
 
     <string name="control_title_fallback">ПК</string>
@@ -69,7 +71,6 @@
 
     <string name="error_invalid_host">Укажите адрес ПК.</string>
     <string name="error_invalid_port">Порт должен быть от 1 до 65535.</string>
-    <string name="error_invalid_token">Введите токен доступа.</string>
     <string name="error_network">Не удалось подключиться. Проверьте адрес и сеть.</string>
     <string name="error_unauthorized">Неверный токен.</string>
     <string name="error_pairing_rejected">Код сопряжения неверный или истёк. Запустите сервер с --pair и отсканируйте свежий QR-код.</string>

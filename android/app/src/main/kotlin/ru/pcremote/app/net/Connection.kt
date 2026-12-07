@@ -1,5 +1,7 @@
 package ru.pcremote.app.net
 
+import okhttp3.HttpUrl.Companion.toHttpUrl
+
 /** Connection parameters entered by the user or scanned from the pairing QR. */
 data class ConnectionConfig(
     val host: String,
@@ -53,7 +55,26 @@ fun buildWebSocketUrl(host: String, port: Int, secure: Boolean = true): String {
     }
 
     val scheme = if (secure) "wss" else "ws"
-    return "$scheme://$hostPart:$port$DEFAULT_PATH"
+    val url = "$scheme://$hostPart:$port$DEFAULT_PATH"
+    // `toHttpUrl` rejects ws/wss, while Request.Builder accepts them. Validate
+    // the same host/path with the equivalent HTTP scheme and return the
+    // WebSocket URL unchanged.
+    val validationUrl = if (secure) {
+        "https://$hostPart:$port$DEFAULT_PATH"
+    } else {
+        "http://$hostPart:$port$DEFAULT_PATH"
+    }
+    val parsed = try {
+        validationUrl.toHttpUrl()
+    } catch (err: IllegalArgumentException) {
+        throw IllegalArgumentException("invalid address: ${err.message}")
+    }
+    require(parsed.host.isNotEmpty()) { "host must not be blank" }
+    require(parsed.encodedPath == DEFAULT_PATH && parsed.query == null && parsed.fragment == null) {
+        "host must not contain a path, query or fragment"
+    }
+    require(parsed.port == port) { "port must be passed separately" }
+    return url
 }
 
 /** High-level connection state shown by the UI. */

@@ -1,6 +1,6 @@
 //! Authentication primitives.
 
-use crate::devices::DeviceStore;
+use crate::devices::{DeviceInfo, DeviceStore};
 use std::sync::Arc;
 
 /// Compares two byte strings in constant time (length leakage is acceptable:
@@ -36,13 +36,19 @@ impl Authenticator {
         self.devices.upsert(device_id, name)
     }
 
-    pub fn is_paired(&self, device_id: &str) -> bool {
-        self.devices.contains(device_id)
+    /// Paired devices, for the tray and the `--list-devices` command.
+    pub fn list_devices(&self) -> Vec<DeviceInfo> {
+        self.devices.list()
     }
 
-    /// Number of devices paired with this server.
-    pub fn device_count(&self) -> usize {
-        self.devices.len()
+    /// Revokes one device token.
+    pub fn remove_device(&self, device_id: &str) -> anyhow::Result<bool> {
+        self.devices.remove(device_id)
+    }
+
+    /// Revokes every device token, for a lost phone or a fresh start.
+    pub fn remove_all_devices(&self) -> anyhow::Result<()> {
+        self.devices.remove_all()
     }
 }
 

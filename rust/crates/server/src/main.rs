@@ -9,6 +9,7 @@
 use anyhow::Context;
 use clap::Parser;
 use pc_remote_server::config::{load_file_config, Config, FileConfig};
+use pc_remote_server::devices::DeviceStore;
 use pc_remote_server::pairing;
 use pc_remote_server::tls::TlsIdentity;
 use pc_remote_server::{
@@ -54,6 +55,12 @@ struct Args {
     /// Remove the sign-in autostart entry and exit.
     #[arg(long)]
     remove_autostart: bool,
+    /// Print paired devices and exit.
+    #[arg(long)]
+    list_devices: bool,
+    /// Revoke a paired device by its id, or `all`, and exit.
+    #[arg(long, value_name = "DEVICE_ID")]
+    unpair: Option<String>,
 }
 
 #[tokio::main]
@@ -117,6 +124,11 @@ async fn run(
         return Ok(());
     }
 
+    if args.list_devices || args.unpair.is_some() {
+        run_device_admin(&data_dir, args.list_devices, args.unpair.as_deref())?;
+        return Ok(());
+    }
+
     // The Run value stores an absolute path: follow the binary when it moved.
     match autostart::sync_current(args.no_tray) {
         Ok(Some(command)) => {
@@ -142,6 +154,7 @@ async fn run(
         .take()
         .or(file.log_level)
         .unwrap_or_else(|| "info".to_owned());
+    config.validate().context("invalid configuration")?;
 
     tracing::info!(
         port = config.port,
@@ -179,10 +192,19 @@ async fn run(
         .context("failed to prepare TLS")?;
 
     // A port that another program already owns is the most common startup
-    // failure; name the address explicitly so the dialog is actionable.
-    let host = pairing::local_ipv4()
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    // failure; name the address explicitly so the dialog is actionable. An
+    // explicit bind address is also the address the phone should use.
+    let host = match config.bind {
+        IpAddr::V4(ip) if !ip.is_unspecified() => ip.to_string(),
+        IpAddr::V6(ip) if !ip.is_unspecified() => ip.to_string(),
+        _ => pairing::local_ipv4()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_owned()),
+    };
+    let loopback = host
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false);
 
     if args.pair {
         print_pairing(&state, &tls.fingerprint, &host)?;
@@ -190,7 +212,7 @@ async fn run(
 
     // Published for the Android app; a loopback-only host has nothing to
     // advertise on the LAN.
-    let _advertiser = if host == "127.0.0.1" {
+    let _advertiser = if loopback {
         None
     } else {
         match discovery::Advertiser::start(
@@ -234,6 +256,37 @@ async fn run(
             Ok(())
         }
     }
+}
+
+/// Lists or revokes paired devices without starting the server.
+fn run_device_admin(data_dir: &Path, list: bool, unpair: Option<&str>) -> anyhow::Result<()> {
+    let store =
+        DeviceStore::load(data_dir.join("devices.json")).context("failed to load devices.json")?;
+
+    if list {
+        let devices = store.list();
+        if devices.is_empty() {
+            console::println("No paired devices.");
+        }
+        for device in devices {
+            console::println(&format!(
+                "{}  {}  paired_at={}",
+                device.device_id, device.name, device.paired_at
+            ));
+        }
+    }
+
+    if let Some(id) = unpair {
+        if id.eq_ignore_ascii_case("all") {
+            store.remove_all().context("failed to revoke devices")?;
+            console::println("All paired devices removed.");
+        } else if store.remove(id).context("failed to revoke device")? {
+            console::println(&format!("Removed device {id}."));
+        } else {
+            console::println(&format!("Device {id} was not paired."));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves when the tray asks to quit; never resolves when no tray is running.

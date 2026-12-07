@@ -41,6 +41,13 @@ impl Config {
         }
     }
 
+    /// Rejects values that would produce an unusable advertisement (port 0
+    /// binds an ephemeral port but the QR would still say 0).
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.port != 0, "port must be between 1 and 65535");
+        Ok(())
+    }
+
     /// `%APPDATA%\pc-remote` on Windows, an XDG-style directory elsewhere.
     pub fn default_data_dir() -> PathBuf {
         if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -118,14 +125,12 @@ mod tests {
     use super::*;
 
     fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pc-remote-config-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // A counter, not the clock: parallel tests used to collide on the
+        // coarse Windows timer and share one config.toml.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("pc-remote-config-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -153,6 +158,15 @@ mod tests {
         assert_eq!(file.name.as_deref(), Some("DESK"));
         assert_eq!(file.log_level.as_deref(), Some("debug"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn port_zero_is_rejected() {
+        let mut config = Config::new("DESK", "/tmp/pc-remote");
+        config.port = 0;
+        assert!(config.validate().is_err());
+        config.port = 47800;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

@@ -13,7 +13,6 @@
     <string name="host_placeholder">192.168.1.10</string>
     <string name="port_label">Port</string>
     <string name="port_hint">default 47800</string>
-    <string name="token_label">Token</string>
     <string name="connect_button">Connect</string>
     <string name="connecting">Connecting…</string>
     <string name="host_hint">Scan the QR code shown by the PC server, or enter the address of a paired PC.</string>
@@ -22,10 +21,13 @@
     <string name="scan_button">Scan QR code</string>
     <string name="scan_title">Pair with PC</string>
     <string name="scan_hint">Point the camera at the QR code shown by the PC server.</string>
+    <string name="scan_camera_failed">The camera could not be started. Close other camera apps, then reopen the scanner; you can also enter the address manually.</string>
+    <string name="open_settings">Open settings</string>
     <string name="scan_permission">Camera permission is required to scan the QR code.</string>
     <string name="discover_button">Find PC on the network</string>
     <string name="discover_title">PCs on the network</string>
     <string name="discover_searching">Searching for PC Remote servers…</string>
+    <string name="discover_failed">Could not search this network. mDNS may be blocked by the Wi-Fi network; enter the address from the PC manually.</string>
     <string name="close">Close</string>
 
     <string name="control_title_fallback">PC</string>
@@ -69,7 +71,6 @@
 
     <string name="error_invalid_host">Enter the PC address.</string>
     <string name="error_invalid_port">Port must be between 1 and 65535.</string>
-    <string name="error_invalid_token">Enter the access token.</string>
     <string name="error_network">Could not connect. Check the address and network.</string>
     <string name="error_unauthorized">Invalid token.</string>
     <string name="error_pairing_rejected">Pairing code is invalid or expired. Start the server with --pair and scan a fresh QR code.</string>
