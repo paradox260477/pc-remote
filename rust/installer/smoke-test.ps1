@@ -9,6 +9,9 @@ $InstallDir = Join-Path $env:ProgramFiles 'PC Remote'
 $InstalledExe = Join-Path $InstallDir 'pc-remote-server.exe'
 $Uninstaller = Join-Path $InstallDir 'unins000.exe'
 $DesktopShortcut = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'PC Remote.lnk'
+$RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$RunValueName = 'PC Remote Server'
+$ExpectedAutostart = '"' + $InstalledExe + '"'
 
 if (-not $SetupPath) {
     $setup = Get-ChildItem -Path (Join-Path $PSScriptRoot 'output') -Filter '*.exe' -File |
@@ -37,6 +40,16 @@ if (Test-Path $InstallDir) {
 }
 if (Test-Path $DesktopShortcut) {
     throw "Desktop shortcut already exists before the smoke test: $DesktopShortcut"
+}
+if ((Get-ItemProperty -LiteralPath $RunKey -ErrorAction SilentlyContinue).$RunValueName) {
+    throw "Autostart entry already exists before the smoke test: $RunValueName"
+}
+
+function Assert-Autostart {
+    $command = (Get-ItemProperty -LiteralPath $RunKey -ErrorAction SilentlyContinue).$RunValueName
+    if ($command -ne $ExpectedAutostart) {
+        throw "Autostart entry is '$command', expected '$ExpectedAutostart'"
+    }
 }
 
 function Assert-FirewallRule {
@@ -78,6 +91,7 @@ try {
         throw "Desktop shortcut was not created: $DesktopShortcut"
     }
     Assert-FirewallRule
+    Assert-Autostart
 
     $uninstall = Start-Process -FilePath $Uninstaller `
         -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' `
@@ -94,8 +108,11 @@ try {
     if (Test-Path $DesktopShortcut) {
         throw "Desktop shortcut still exists after uninstall: $DesktopShortcut"
     }
+    if ((Get-ItemProperty -LiteralPath $RunKey -ErrorAction SilentlyContinue).$RunValueName) {
+        throw "Autostart entry still exists after uninstall: $RunValueName"
+    }
 
-    Write-Host 'Installer smoke test passed: installed, firewall rule and desktop shortcut present, uninstalled, cleanup verified.'
+    Write-Host 'Installer smoke test passed: installed, firewall rule, desktop shortcut and autostart present, uninstalled, cleanup verified.'
 }
 finally {
     # Keep a failed smoke test from leaving a firewall rule or Program Files
@@ -113,5 +130,8 @@ finally {
     }
     if (Test-Path $DesktopShortcut) {
         Remove-Item -LiteralPath $DesktopShortcut -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $RunKey) {
+        Remove-ItemProperty -LiteralPath $RunKey -Name $RunValueName -ErrorAction SilentlyContinue
     }
 }

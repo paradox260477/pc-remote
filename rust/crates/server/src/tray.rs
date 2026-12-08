@@ -52,7 +52,7 @@ mod imp {
     use super::*;
     use crate::pairing;
     use native_windows_gui as nwg;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::path::Path;
     use std::rc::Rc;
     use tokio::sync::oneshot::Sender;
@@ -62,6 +62,9 @@ mod imp {
     const QR_TARGET: u32 = 280;
     const TRAY_TIP: &str = "PC Remote — сопряжение телефона";
     const TASKBAR_CREATED_HANDLER_ID: usize = 0x10001;
+    /// Check the tray for about ten seconds after startup. At sign-in the
+    /// shell may not accept NIM_ADD yet.
+    const TRAY_REGISTER_RETRY_LIMIT: u8 = 20;
 
     pub(super) fn run(
         state: Arc<ServerState>,
@@ -90,9 +93,9 @@ mod imp {
         folder_btn: nwg::Button,
         hide_btn: nwg::Button,
         tray: RefCell<nwg::TrayNotification>,
+        tray_retry: Cell<u8>,
         menu: nwg::Menu,
         item_show: nwg::MenuItem,
-        item_new: nwg::MenuItem,
         item_folder: nwg::MenuItem,
         item_autostart: nwg::MenuItem,
         item_unpair: nwg::MenuItem,
@@ -229,12 +232,6 @@ mod imp {
                 .parent(&menu)
                 .build(&mut item_show)?;
 
-            let mut item_new = nwg::MenuItem::default();
-            nwg::MenuItem::builder()
-                .text("Новый код сопряжения")
-                .parent(&menu)
-                .build(&mut item_new)?;
-
             let mut item_folder = nwg::MenuItem::default();
             nwg::MenuItem::builder()
                 .text("Открыть папку данных")
@@ -296,9 +293,9 @@ mod imp {
                 folder_btn,
                 hide_btn,
                 tray: RefCell::new(tray),
+                tray_retry: Cell::new(TRAY_REGISTER_RETRY_LIMIT),
                 menu,
                 item_show,
-                item_new,
                 item_folder,
                 item_autostart,
                 item_unpair,
@@ -341,7 +338,9 @@ mod imp {
                     move |_hwnd, msg, _wparam, _lparam| {
                         if msg == taskbar_created {
                             if let Some(ui) = tray_weak.upgrade() {
+                                tracing::info!("Explorer restarted; rebuilding the tray icon");
                                 ui.restore_tray();
+                                ui.tray_retry.set(TRAY_REGISTER_RETRY_LIMIT);
                             }
                         }
                         None
@@ -380,9 +379,6 @@ mod imp {
                 }
                 E::OnMenuItemSelected => {
                     if handle == self.item_show.handle {
-                        self.show_window();
-                    } else if handle == self.item_new.handle {
-                        self.open_code();
                         self.show_window();
                     } else if handle == self.item_folder.handle {
                         self.open_data_dir();
@@ -443,7 +439,7 @@ mod imp {
             match build_tray(&self.window, &self.icon) {
                 Ok(tray) => {
                     *self.tray.borrow_mut() = tray;
-                    tracing::info!("tray icon restored after Explorer restart");
+                    tracing::debug!("tray notification rebuilt");
                 }
                 Err(err) => tracing::warn!(%err, "failed to restore the tray icon"),
             }
@@ -455,7 +451,32 @@ mod imp {
             }
         }
 
+        /// Re-registers the icon if the shell was not ready when the window
+        /// was created. NWG ignores the result of NIM_ADD, so without this a
+        /// start at sign-in can leave the server running without a tray icon.
+        fn ensure_tray_registered(&self) {
+            if self.tray_retry.get() == 0 {
+                return;
+            }
+            if tray_icon_registered(&self.window) {
+                self.tray_retry.set(0);
+                return;
+            }
+
+            let remaining = self.tray_retry.get() - 1;
+            self.tray_retry.set(remaining);
+            if remaining == TRAY_REGISTER_RETRY_LIMIT - 1 {
+                tracing::warn!("tray icon is not registered yet; retrying");
+            }
+            self.restore_tray();
+            if remaining == 0 {
+                tracing::error!("tray icon registration failed; showing the pairing window");
+                self.show_window();
+            }
+        }
+
         fn tick(&self) {
+            self.ensure_tray_registered();
             if !self.window.visible() {
                 return;
             }
@@ -587,6 +608,24 @@ mod imp {
                 nwg::unbind_event_handler(&handler);
             }
         }
+    }
+
+    fn tray_icon_registered(window: &nwg::Window) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+
+        let Some(hwnd) = window.handle.hwnd() else {
+            return false;
+        };
+        let identifier = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: HWND(hwnd.cast()),
+            uID: 0,
+            guidItem: Default::default(),
+        };
+        // SAFETY: the identifier is initialized and lives for the call. This
+        // also succeeds for an icon hidden in the Windows 11 overflow area.
+        unsafe { Shell_NotifyIconGetRect(&identifier).is_ok() }
     }
 
     fn build_tray(

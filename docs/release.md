@@ -52,11 +52,19 @@ signtool verify /pa /v rust\target\release\pc-remote-server.exe
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" rust\installer\pc-remote.iss
 ```
 
-Готовый установщик появится в `rust\installer\output\`. Версия берётся из
-`rust\target\release\pc-remote-server.exe`, поэтому `cargo build --release` должен
-быть выполнен до ISCC. Отдельного шага для автозапуска нет: его включает сам
-сервер (`--install-autostart` или галочка в меню трея). В мастере есть задачи
-«Создать значок на рабочем столе» и «Разрешить подключения к PC Remote в
+Готовый установщик появится в `rust\installer\output\`. Версия приложения
+берётся из `rust\target\release\pc-remote-server.exe`, поэтому
+`cargo build --release` должен быть выполнен до ISCC. У самого установщика
+отдельная версия: `InstallerVersion` в `pc-remote.iss` (сейчас `0.1.0.1`); она
+попадает в имя `pc-remote-0.1.0.1-setup.exe` и в свойства setup-файла.
+
+Если при запуске установщика сервер уже работает, мастер предлагает
+«Переустановить» (закрыть PC Remote и продолжить) или «Отмена» (выйти, ничего
+не меняя). В тихом режиме (`/VERYSILENT`) запущенный сервер не закрывается
+автоматически: установка завершается ошибкой, поэтому перед smoke-тестом
+сервер должен быть остановлен. Отдельного шага для автозапуска нет: его
+включает сам сервер (`--install-autostart` или галочка в меню трея). В мастере
+есть задачи «Создать значок на рабочем столе» и «Разрешить подключения к PC Remote в
 локальной сети»: вторая добавляет правило Windows Firewall для TCP 47800
 (профили private и domain), иначе телефон не сможет подключиться, хотя mDNS
 будет работать. При обновлении правило пересоздаётся, при деинсталляции
@@ -66,9 +74,11 @@ signtool verify /pa /v rust\target\release\pc-remote-server.exe
 CI-джоба `Rust (fmt, clippy, test, installer smoke)` собирает release-сервер,
 ставит Inno Setup 6 (если его нет на runner) и компилирует этот скрипт. Затем
 `rust/installer/smoke-test.ps1` тихо устанавливает setup, проверяет наличие правила
-firewall для TCP 47800 (inbound, allow, Domain/Private, LocalSubnet) и ярлыка
-`PC Remote` на общем рабочем столе, удаляет программу и проверяет, что каталог
-`Program Files\PC Remote`, правило и ярлык исчезли.
+firewall для TCP 47800 (inbound, allow, Domain/Private, LocalSubnet), ярлыка
+`PC Remote` на общем рабочем столе и записи автозапуска `PC Remote Server` в
+`HKCU\...\Run`, указывающей на установленный exe. Затем удаляет программу и
+проверяет, что каталог `Program Files\PC Remote`, правило, ярлык и запись
+автозапуска исчезли.
 Готовый `pc-remote-*-setup.exe` сохраняется в артефакте `pc-remote-installer`
 на 14 дней. Артефакт загружается до smoke-теста, поэтому setup остаётся
 доступным для отладки, даже если тест не прошёл; при падении теста job падает.
