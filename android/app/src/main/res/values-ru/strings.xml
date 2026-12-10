@@ -98,6 +98,7 @@
     <string name="error_file_too_large">Файл больше 100 МБ.</string>
     <string name="error_file_read">Не удалось прочитать файл.</string>
 
+    <string name="touchpad_help">Один палец — курсор\nКороткое касание — клик\nЗажать и вести — перетаскивание\nДва пальца — прокрутка\nКасание двумя пальцами — правый клик</string>
     <string name="touchpad_speed">Скорость</string>
     <string name="mouse_left">Левая</string>
     <string name="mouse_right">Правая</string>

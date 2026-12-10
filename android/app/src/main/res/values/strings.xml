@@ -98,6 +98,7 @@
     <string name="error_file_too_large">The file is larger than 100 MB.</string>
     <string name="error_file_read">Could not read the file.</string>
 
+    <string name="touchpad_help">One finger moves the pointer\nTap clicks\nHold and drag to drag\nTwo fingers scroll\nTwo-finger tap right-clicks</string>
     <string name="touchpad_speed">Speed</string>
     <string name="mouse_left">Left</string>
     <string name="mouse_right">Right</string>
