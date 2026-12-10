@@ -2,7 +2,7 @@
 //! It records every call so session-level tests can assert on effects.
 
 use crate::{Platform, PlatformError, VolumeState};
-use protocol::{Action, Button, MediaKey};
+use protocol::{Action, Button, MediaKey, SpecialKey};
 use std::sync::{Arc, Mutex};
 
 /// One recorded platform call.
@@ -18,6 +18,8 @@ pub enum MockCall {
     GetClipboard,
     SetClipboard(String),
     MediaKey(MediaKey),
+    TypeText(String),
+    PressKey(SpecialKey),
     KeepAwake(bool),
     MouseMove(i32, i32),
     MouseButton(Button, Action),
@@ -147,6 +149,16 @@ impl Platform for MockPlatform {
         Ok(())
     }
 
+    fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.record(MockCall::TypeText(text.to_owned()));
+        Ok(())
+    }
+
+    fn press_key(&self, key: SpecialKey) -> Result<(), PlatformError> {
+        self.record(MockCall::PressKey(key));
+        Ok(())
+    }
+
     fn mouse_move(&self, dx: i32, dy: i32) -> Result<(), PlatformError> {
         self.record(MockCall::MouseMove(dx, dy));
         Ok(())
@@ -193,6 +205,8 @@ mod tests {
         mock.set_clipboard_text("clip").unwrap();
         assert_eq!(mock.clipboard_text().unwrap(), "clip");
         mock.media_key(MediaKey::Next).unwrap();
+        mock.type_text("hi").unwrap();
+        mock.press_key(SpecialKey::Enter).unwrap();
         mock.set_keep_awake(true).unwrap();
 
         assert_eq!(
@@ -216,6 +230,8 @@ mod tests {
                 MockCall::SetClipboard("clip".into()),
                 MockCall::GetClipboard,
                 MockCall::MediaKey(MediaKey::Next),
+                MockCall::TypeText("hi".into()),
+                MockCall::PressKey(SpecialKey::Enter),
                 MockCall::KeepAwake(true),
             ]
         );

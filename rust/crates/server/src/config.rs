@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 /// File name of the optional configuration inside the data directory.
 pub const CONFIG_FILE: &str = "config.toml";
 
+/// Folder under Downloads that receives files from the phone.
+pub const RECEIVE_DIR_NAME: &str = "PC Remote";
+
 /// Written on first run; every key is commented out, so it changes nothing
 /// until the user edits it.
 const TEMPLATE: &str = "\
@@ -27,6 +30,8 @@ pub struct Config {
     pub server_name: String,
     /// Directory for `cert.pem`, `key.pem`, `devices.json`, `config.toml` and logs.
     pub data_dir: PathBuf,
+    /// Directory that receives files sent by the phone.
+    pub receive_dir: PathBuf,
     pub log_level: String,
 }
 
@@ -37,6 +42,7 @@ impl Config {
             port: protocol::DEFAULT_PORT,
             server_name: server_name.into(),
             data_dir: data_dir.into(),
+            receive_dir: default_receive_dir(),
             log_level: "info".to_owned(),
         }
     }
@@ -61,6 +67,28 @@ impl Config {
         }
         PathBuf::from("pc-remote-data")
     }
+
+    /// `Downloads\PC Remote` for the current user. `PC_REMOTE_DOWNLOAD_DIR`
+    /// overrides it, which is also how tests keep uploads out of the real
+    /// Downloads folder.
+    pub fn default_receive_dir() -> PathBuf {
+        default_receive_dir()
+    }
+}
+
+fn default_receive_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PC_REMOTE_DOWNLOAD_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(home).join("Downloads").join(RECEIVE_DIR_NAME);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Downloads").join(RECEIVE_DIR_NAME);
+    }
+    PathBuf::from(RECEIVE_DIR_NAME)
 }
 
 impl std::fmt::Debug for Config {
@@ -70,6 +98,7 @@ impl std::fmt::Debug for Config {
             .field("port", &self.port)
             .field("server_name", &self.server_name)
             .field("data_dir", &self.data_dir)
+            .field("receive_dir", &self.receive_dir)
             .field("log_level", &self.log_level)
             .finish()
     }

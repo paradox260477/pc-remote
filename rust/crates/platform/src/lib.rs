@@ -10,7 +10,7 @@ pub mod mock;
 pub mod windows;
 
 pub use handle::PlatformHandle;
-use protocol::{Action, Button, MediaKey};
+use protocol::{Action, Button, MediaKey, SpecialKey};
 use std::sync::Arc;
 
 /// Current audio state of the default render endpoint.
@@ -48,6 +48,10 @@ pub trait Platform: Send + Sync {
     fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError>;
     /// Presses one of the media transport keys.
     fn media_key(&self, key: MediaKey) -> Result<(), PlatformError>;
+    /// Types text into the window that has the keyboard focus.
+    fn type_text(&self, text: &str) -> Result<(), PlatformError>;
+    /// Presses one non-text key in the focused window.
+    fn press_key(&self, key: SpecialKey) -> Result<(), PlatformError>;
     /// While `on`, keeps the system and the display awake.
     fn set_keep_awake(&self, on: bool) -> Result<(), PlatformError>;
     fn mouse_move(&self, dx: i32, dy: i32) -> Result<(), PlatformError>;

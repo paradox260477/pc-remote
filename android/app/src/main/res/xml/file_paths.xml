@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Files the PC sent to an Android 9 phone land under files/Download. -->
+    <external-files-path
+        name="downloads"
+        path="." />
+</paths>

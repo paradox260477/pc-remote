@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -180,6 +181,117 @@ class ProtocolTest {
     fun `boolean flags must not be strings`() {
         assertThrows<ProtocolException> {
             parseServerMessage("""{"t":"state","volume":10,"muted":"false"}""")
+        }
+    }
+
+    @Test
+    fun `keyboard text and keys are encoded`() {
+        val text = obj(encode(ClientCommand.KeyboardText("привет"), id = 20))
+        assertEquals("keyboard_text", text["t"]!!.jsonPrimitive.content)
+        assertEquals("привет", text["text"]!!.jsonPrimitive.content)
+        assertEquals(20, text["id"]!!.jsonPrimitive.int)
+
+        val key = obj(encode(ClientCommand.KeyboardKey(SpecialKey.PageDown), id = 21))
+        assertEquals("keyboard_key", key["t"]!!.jsonPrimitive.content)
+        assertEquals("page_down", key["key"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `keyboard text rejects empty and oversized frames`() {
+        assertThrows<IllegalArgumentException> { encode(ClientCommand.KeyboardText("")) }
+        assertThrows<IllegalArgumentException> {
+            encode(ClientCommand.KeyboardText("x".repeat(MAX_KEYBOARD_BYTES + 1)))
+        }
+    }
+
+    @Test
+    fun `long keyboard text is split without losing characters`() {
+        val text = "Ж".repeat(MAX_KEYBOARD_BYTES)
+        val frames = splitForKeyboard(text)
+        assertTrue(frames.size > 1)
+        assertTrue(frames.all { jsonEscapedLen(it) <= MAX_KEYBOARD_BYTES })
+        assertEquals(text, frames.joinToString(""))
+        assertEquals(emptyList<String>(), splitForKeyboard(""))
+    }
+
+    @Test
+    fun `file frames are encoded`() {
+        val begin = obj(encode(ClientCommand.FileBegin("photo.jpg", 4096), id = 30))
+        assertEquals("file_begin", begin["t"]!!.jsonPrimitive.content)
+        assertEquals("photo.jpg", begin["name"]!!.jsonPrimitive.content)
+        assertEquals(4096L, begin["size"]!!.jsonPrimitive.long)
+        assertEquals(30, begin["id"]!!.jsonPrimitive.int)
+
+        val chunk = obj(encode(ClientCommand.FileChunk("AAEC"), id = 31))
+        assertEquals("file_chunk", chunk["t"]!!.jsonPrimitive.content)
+        assertEquals("AAEC", chunk["data"]!!.jsonPrimitive.content)
+        assertNull(chunk["id"])
+
+        val end = obj(encode(ClientCommand.FileEnd, id = 32))
+        assertEquals("file_end", end["t"]!!.jsonPrimitive.content)
+        assertEquals(32, end["id"]!!.jsonPrimitive.int)
+    }
+
+    @Test
+    fun `file begin rejects unsafe names and big files`() {
+        assertThrows<IllegalArgumentException> { encode(ClientCommand.FileBegin("", 1)) }
+        assertThrows<IllegalArgumentException> {
+            encode(ClientCommand.FileBegin("../secret.txt", 1))
+        }
+        assertThrows<IllegalArgumentException> {
+            encode(ClientCommand.FileBegin("dir/file.txt", 1))
+        }
+        assertThrows<IllegalArgumentException> {
+            encode(ClientCommand.FileBegin("x".repeat(MAX_FILE_NAME_LEN + 1), 1))
+        }
+        assertThrows<IllegalArgumentException> {
+            encode(ClientCommand.FileBegin("big.bin", MAX_FILE_SIZE + 1))
+        }
+    }
+
+    @Test
+    fun `file chunk length is checked`() {
+        assertThrows<IllegalArgumentException> {
+            encode(ClientCommand.FileChunk("A".repeat(MAX_FILE_CHUNK_B64_LEN + 1)))
+        }
+    }
+
+    @Test
+    fun `file saved is parsed`() {
+        val message = parseServerMessage(
+            """{"t":"file_saved","name":"photo.jpg","path":"C:\\Users\\me\\Downloads\\PC Remote\\photo.jpg"}""",
+        )
+        assertEquals(
+            ServerMessage.FileSaved(
+                "photo.jpg",
+                "C:\\Users\\me\\Downloads\\PC Remote\\photo.jpg",
+            ),
+            message,
+        )
+    }
+
+    @Test
+    fun `file push messages are parsed`() {
+        assertEquals(
+            ServerMessage.FileSendBegin("report.pdf", 4096),
+            parseServerMessage("""{"t":"file_send_begin","name":"report.pdf","size":4096}"""),
+        )
+        assertEquals(
+            ServerMessage.FileSendChunk("AAEC"),
+            parseServerMessage("""{"t":"file_send_chunk","data":"AAEC"}"""),
+        )
+        assertEquals(
+            ServerMessage.FileSendEnd("report.pdf"),
+            parseServerMessage("""{"t":"file_send_end","name":"report.pdf"}"""),
+        )
+    }
+
+    @Test
+    fun `file push size above the limit is rejected`() {
+        assertThrows<ProtocolException> {
+            parseServerMessage(
+                """{"t":"file_send_begin","name":"big.bin","size":${MAX_FILE_SIZE + 1}}""",
+            )
         }
     }
 

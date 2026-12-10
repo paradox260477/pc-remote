@@ -16,7 +16,7 @@
 
 ```toml
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 ```
 
 ## Сборка
@@ -55,8 +55,8 @@ signtool verify /pa /v rust\target\release\pc-remote-server.exe
 Готовый установщик появится в `rust\installer\output\`. Версия приложения
 берётся из `rust\target\release\pc-remote-server.exe`, поэтому
 `cargo build --release` должен быть выполнен до ISCC. У самого установщика
-отдельная версия: `InstallerVersion` в `pc-remote.iss` (сейчас `0.1.0.1`); она
-попадает в имя `pc-remote-0.1.0.1-setup.exe` и в свойства setup-файла.
+отдельная версия: `InstallerVersion` в `pc-remote.iss` (сейчас `0.3.0.1`); она
+попадает в имя `pc-remote-0.3.0.1-setup.exe` и в свойства setup-файла.
 
 Если при запуске установщика сервер уже работает, мастер предлагает
 «Переустановить» (закрыть PC Remote и продолжить) или «Отмена» (выйти, ничего

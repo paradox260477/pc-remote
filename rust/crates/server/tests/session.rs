@@ -1,14 +1,15 @@
 //! End-to-end session tests: a real TCP/WebSocket server on localhost, the
 //! mock platform, and a tungstenite client.
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use pc_remote_server::config::Config;
 use pc_remote_server::{net, state::ServerState};
 use platform::mock::{MockCall, MockPlatform};
 use platform::{Platform, PlatformHandle};
 use protocol::{
-    Action, Button, ClientMsg, ErrorCode, MediaKey, PowerAction, ServerMsg, CLOSE_OVERLOADED,
-    CLOSE_RATE_LIMITED, CLOSE_UNAUTHORIZED, PROTOCOL_VERSION,
+    Action, Button, ClientMsg, ErrorCode, MediaKey, PowerAction, ServerMsg, SpecialKey,
+    CLOSE_OVERLOADED, CLOSE_RATE_LIMITED, CLOSE_UNAUTHORIZED, PROTOCOL_VERSION,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -34,11 +35,10 @@ async fn start() -> Fixture {
     let mock = Arc::new(MockPlatform::new());
     let backend: Arc<dyn Platform> = mock.clone();
     let data_dir = temp_dir();
-    let state = ServerState::new(
-        PlatformHandle::spawn(backend),
-        Config::new("test-pc", data_dir.clone()),
-    )
-    .expect("state");
+    let mut config = Config::new("test-pc", data_dir.clone());
+    // Keep test uploads out of the real Downloads folder.
+    config.receive_dir = data_dir.join("received");
+    let state = ServerState::new(PlatformHandle::spawn(backend), config).expect("state");
 
     // Pair the device used by most tests so `hello` carries a valid token.
     let device_id = "test-device".to_owned();
@@ -682,6 +682,130 @@ async fn keep_awake_is_held_until_the_last_session_leaves() {
     let _ = std::fs::remove_dir_all(&fixture.data_dir);
 }
 
+#[tokio::test]
+async fn keyboard_text_and_keys_reach_the_platform() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    hello(&mut ws, &fixture).await;
+
+    send(
+        &mut ws,
+        &ClientMsg::KeyboardText {
+            text: "привет".into(),
+            id: Some(21),
+        },
+    )
+    .await;
+    expect_ack(&mut ws, 21).await;
+
+    send(
+        &mut ws,
+        &ClientMsg::KeyboardKey {
+            key: SpecialKey::Enter,
+            id: Some(22),
+        },
+    )
+    .await;
+    expect_ack(&mut ws, 22).await;
+
+    wait_for_call(&fixture.mock, MockCall::TypeText("привет".into())).await;
+    wait_for_call(&fixture.mock, MockCall::PressKey(SpecialKey::Enter)).await;
+
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
+#[tokio::test]
+async fn file_upload_is_saved_in_the_receive_dir() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    hello(&mut ws, &fixture).await;
+
+    let data = b"hello file";
+    send(
+        &mut ws,
+        &ClientMsg::FileBegin {
+            name: "note.txt".into(),
+            size: data.len() as u64,
+            id: Some(31),
+        },
+    )
+    .await;
+    expect_ack(&mut ws, 31).await;
+
+    send(
+        &mut ws,
+        &ClientMsg::FileChunk {
+            data: STANDARD.encode(&data[..5]),
+        },
+    )
+    .await;
+    send(
+        &mut ws,
+        &ClientMsg::FileChunk {
+            data: STANDARD.encode(&data[5..]),
+        },
+    )
+    .await;
+    send(&mut ws, &ClientMsg::FileEnd { id: Some(32) }).await;
+
+    let path = match recv(&mut ws).await {
+        ServerMsg::FileSaved { name, path } => {
+            assert_eq!(name, "note.txt");
+            path
+        }
+        other => panic!("expected file_saved, got {other:?}"),
+    };
+    expect_ack(&mut ws, 32).await;
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    assert!(std::path::Path::new(&path).starts_with(fixture.data_dir.join("received")));
+
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
+#[tokio::test]
+async fn a_dropped_upload_leaves_no_partial_file() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    hello(&mut ws, &fixture).await;
+
+    send(
+        &mut ws,
+        &ClientMsg::FileBegin {
+            name: "photo.jpg".into(),
+            size: 10,
+            id: Some(41),
+        },
+    )
+    .await;
+    expect_ack(&mut ws, 41).await;
+    send(
+        &mut ws,
+        &ClientMsg::FileChunk {
+            data: STANDARD.encode(b"abc"),
+        },
+    )
+    .await;
+    let path = fixture.data_dir.join("received").join("photo.jpg");
+    for _ in 0..200 {
+        if path.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(path.exists(), "the upload must create the file");
+
+    let _ = ws.close(None).await;
+    for _ in 0..300 {
+        if !path.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!path.exists(), "an unfinished upload must be deleted");
+
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
 /// Reads messages until the ack for `id` arrives, skipping `state` updates.
 async fn expect_ack(ws: &mut Ws, id: u32) {
     loop {
@@ -694,4 +818,220 @@ async fn expect_ack(ws: &mut Ws, id: u32) {
             other => panic!("expected ack {id}, got {other:?}"),
         }
     }
+}
+
+/// A file queued by the tray reaches the phone in one begin/chunk/end run.
+#[tokio::test]
+async fn pushed_file_reaches_the_phone() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    // `hello` already reads the welcome and the first state message.
+    hello(&mut ws, &fixture).await;
+
+    let path = fixture.data_dir.join("sent.txt");
+    std::fs::write(&path, b"hello phone").unwrap();
+
+    // The session subscribes to pushes just after the welcome; retry briefly.
+    let mut queued = false;
+    for _ in 0..100 {
+        if fixture.state.queue_push(path.clone()).is_ok() {
+            queued = true;
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(queued, "no session accepted the push");
+
+    match recv(&mut ws).await {
+        ServerMsg::FileSendBegin { name, size } => {
+            assert_eq!(name, "sent.txt");
+            assert_eq!(size, 11);
+        }
+        other => panic!("expected file_send_begin, got {other:?}"),
+    }
+
+    let mut payload = Vec::new();
+    loop {
+        match recv(&mut ws).await {
+            ServerMsg::FileSendChunk { data } => {
+                payload.extend(STANDARD.decode(data).expect("base64 chunk"));
+            }
+            ServerMsg::FileSendEnd { name } => {
+                assert_eq!(name, "sent.txt");
+                break;
+            }
+            other => panic!("expected a chunk, got {other:?}"),
+        }
+    }
+    assert_eq!(payload, b"hello phone");
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
+/// Two files queued together must reach the phone one after the other, never
+/// mixed: the phone writes one file and cannot split interleaved chunks.
+#[tokio::test]
+async fn two_pushes_reach_the_phone_one_after_another() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    hello(&mut ws, &fixture).await;
+
+    let first = fixture.data_dir.join("first.bin");
+    let second = fixture.data_dir.join("second.bin");
+    let first_bytes = vec![1u8; 40 * 1024];
+    let second_bytes = vec![2u8; 40 * 1024];
+    std::fs::write(&first, &first_bytes).unwrap();
+    std::fs::write(&second, &second_bytes).unwrap();
+
+    // Retry briefly: the session subscribes to pushes just after the welcome.
+    let mut queued = false;
+    for _ in 0..100 {
+        if fixture.state.queue_push(first.clone()).is_ok() {
+            queued = true;
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(queued, "no session accepted the push");
+    fixture.state.queue_push(second.clone()).unwrap();
+
+    let mut current = String::new();
+    let mut payload = Vec::new();
+    let mut finished = false;
+    while !finished {
+        match timeout(Duration::from_secs(10), recv(&mut ws))
+            .await
+            .expect("the pushed files never finished")
+        {
+            ServerMsg::FileSendBegin { name, size } => {
+                assert!(
+                    current.is_empty(),
+                    "{name} started before the last file ended"
+                );
+                let expected = first_bytes.len() as u64;
+                assert_eq!(size, expected);
+                current = name;
+                payload.clear();
+            }
+            ServerMsg::FileSendChunk { data } => {
+                assert!(!current.is_empty(), "a chunk arrived without a begin");
+                payload.extend(STANDARD.decode(data).expect("base64 chunk"));
+            }
+            ServerMsg::FileSendEnd { name } => {
+                assert_eq!(name, current, "the end frame names another file");
+                let expected = if name == "first.bin" {
+                    &first_bytes
+                } else {
+                    &second_bytes
+                };
+                assert_eq!(&payload, expected, "{name} arrived damaged");
+                finished = name == "second.bin";
+                current.clear();
+            }
+            other => panic!("expected a file frame, got {other:?}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
+/// A file that vanished before the session could open it must not leave the
+/// phone with a begin frame and no end frame.
+#[tokio::test]
+async fn a_missing_file_is_not_announced_to_the_phone() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    hello(&mut ws, &fixture).await;
+
+    let path = fixture.data_dir.join("gone.bin");
+    std::fs::write(&path, vec![3u8; 8 * 1024]).unwrap();
+    // Queue a second file to keep the session busy, then remove the first one
+    // before its worker opens it.
+    let first = fixture.data_dir.join("kept.bin");
+    std::fs::write(&first, vec![4u8; 8 * 1024]).unwrap();
+    let mut queued = false;
+    for _ in 0..100 {
+        if fixture.state.queue_push(first.clone()).is_ok() {
+            queued = true;
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(queued, "no session accepted the push");
+    fixture.state.queue_push(path.clone()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    // The kept file arrives whole; no frame ever names the removed one.
+    loop {
+        match timeout(Duration::from_secs(10), recv(&mut ws))
+            .await
+            .expect("the push never finished")
+        {
+            ServerMsg::FileSendBegin { name, .. } => assert_eq!(name, "kept.bin"),
+            ServerMsg::FileSendChunk { .. } => {}
+            ServerMsg::FileSendEnd { name } => {
+                assert_eq!(name, "kept.bin");
+                break;
+            }
+            other => panic!("expected a file frame, got {other:?}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
+/// Without a phone the tray must not queue anything.
+#[tokio::test]
+async fn push_without_a_phone_is_rejected() {
+    let fixture = start().await;
+    let path = fixture.data_dir.join("sent.txt");
+    std::fs::write(&path, b"x").unwrap();
+    assert!(fixture.state.queue_push(path).is_err());
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
+}
+
+/// The tray's progress bar sees a push move from zero to the full size.
+#[tokio::test]
+async fn pushed_file_reports_progress() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    hello(&mut ws, &fixture).await;
+
+    let data = vec![7u8; 40 * 1024];
+    let path = fixture.data_dir.join("progress.bin");
+    std::fs::write(&path, &data).unwrap();
+
+    let mut progress = fixture.state.subscribe_push_progress();
+    let mut queued = false;
+    for _ in 0..100 {
+        if fixture.state.queue_push(path.clone()).is_ok() {
+            queued = true;
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(queued, "no session accepted the push");
+
+    loop {
+        match recv(&mut ws).await {
+            ServerMsg::FileSendBegin { .. } | ServerMsg::FileSendChunk { .. } => {}
+            ServerMsg::FileSendEnd { .. } => break,
+            other => panic!("unexpected message {other:?}"),
+        }
+    }
+
+    let total = data.len() as u64;
+    // The last report may trail the end frame by a moment.
+    for _ in 0..100 {
+        if progress.borrow().as_ref().is_some_and(|p| p.sent == total) {
+            break;
+        }
+        timeout(Duration::from_millis(100), progress.changed())
+            .await
+            .expect("progress never reached the full size")
+            .expect("progress channel closed");
+    }
+    let seen = progress.borrow().clone().expect("progress was reported");
+    assert_eq!(seen.name, "progress.bin");
+    assert_eq!(seen.total, total);
+    assert_eq!(seen.sent, total);
+
+    let _ = std::fs::remove_dir_all(&fixture.data_dir);
 }

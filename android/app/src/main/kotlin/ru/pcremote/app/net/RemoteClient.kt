@@ -126,6 +126,20 @@ class RemoteClient(
         return if (ws.send(frame)) id else null
     }
 
+    /**
+     * Sends one file chunk. Chunks carry no `id`, so [send] cannot report
+     * whether they went out; this returns the socket's answer instead.
+     */
+    fun sendChunk(base64: String): Boolean {
+        val ws = synchronized(lock) { socket } ?: return false
+        val frame = try {
+            encode(ClientCommand.FileChunk(base64))
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        return ws.send(frame)
+    }
+
     /** Closes the socket if any and resets the state to [ConnectionState.Disconnected]. */
     fun disconnect() {
         val ws = synchronized(lock) {
@@ -242,7 +256,11 @@ class RemoteClient(
 }
 
 private val ClientCommand.expectsAck: Boolean
-    get() = this !is ClientCommand.Hello && !isMouse
+    get() = this !is ClientCommand.Hello && !isMouse && !isBulk
+
+/** Chunks are high-rate traffic: no ack id, and their own server budget. */
+private val ClientCommand.isBulk: Boolean
+    get() = this is ClientCommand.FileChunk
 
 private val ClientCommand.isMouse: Boolean
     get() = this is ClientCommand.MouseMove ||

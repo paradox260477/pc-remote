@@ -5,7 +5,7 @@
 //! response, so the tokio runtime never blocks.
 
 use crate::{Platform, PlatformError, VolumeState};
-use protocol::{Action, Button, MediaKey};
+use protocol::{Action, Button, MediaKey, SpecialKey};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
@@ -25,6 +25,8 @@ enum Request {
     GetClipboard(oneshot::Sender<PlatformResult<String>>),
     SetClipboard(String, oneshot::Sender<PlatformResult<()>>),
     MediaKey(MediaKey, oneshot::Sender<PlatformResult<()>>),
+    TypeText(String, oneshot::Sender<PlatformResult<()>>),
+    PressKey(SpecialKey, oneshot::Sender<PlatformResult<()>>),
     KeepAwake(bool, oneshot::Sender<PlatformResult<()>>),
     MouseMove(i32, i32, oneshot::Sender<PlatformResult<()>>),
     MouseButton(Button, Action, oneshot::Sender<PlatformResult<()>>),
@@ -121,6 +123,18 @@ impl PlatformHandle {
         rx.await.map_err(worker_gone)?
     }
 
+    pub async fn type_text(&self, text: String) -> PlatformResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::TypeText(text, tx))?;
+        rx.await.map_err(worker_gone)?
+    }
+
+    pub async fn press_key(&self, key: SpecialKey) -> PlatformResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::PressKey(key, tx))?;
+        rx.await.map_err(worker_gone)?
+    }
+
     pub async fn set_keep_awake(&self, on: bool) -> PlatformResult<()> {
         let (tx, rx) = oneshot::channel();
         self.send(Request::KeepAwake(on, tx))?;
@@ -200,6 +214,12 @@ fn worker(platform: Arc<dyn Platform>, rx: mpsc::Receiver<Request>) {
             Request::MediaKey(key, tx) => {
                 let _ = tx.send(platform.media_key(key));
             }
+            Request::TypeText(text, tx) => {
+                let _ = tx.send(platform.type_text(&text));
+            }
+            Request::PressKey(key, tx) => {
+                let _ = tx.send(platform.press_key(key));
+            }
             Request::KeepAwake(on, tx) => {
                 let _ = tx.send(platform.set_keep_awake(on));
             }
@@ -245,6 +265,8 @@ mod tests {
             .unwrap();
         handle.scroll(0, 120).await.unwrap();
         handle.display_off().await.unwrap();
+        handle.type_text("hi".into()).await.unwrap();
+        handle.press_key(SpecialKey::Enter).await.unwrap();
 
         assert_eq!(
             handle.get_volume().await.unwrap(),
@@ -262,6 +284,8 @@ mod tests {
                 MockCall::MouseButton(Button::Left, Action::Click),
                 MockCall::Scroll(0, 120),
                 MockCall::DisplayOff,
+                MockCall::TypeText("hi".into()),
+                MockCall::PressKey(SpecialKey::Enter),
             ]
         );
     }

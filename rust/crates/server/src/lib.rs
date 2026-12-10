@@ -7,6 +7,7 @@ pub mod config;
 pub mod console;
 pub mod devices;
 pub mod discovery;
+pub mod files;
 pub mod logging;
 pub mod net;
 pub mod pairing;

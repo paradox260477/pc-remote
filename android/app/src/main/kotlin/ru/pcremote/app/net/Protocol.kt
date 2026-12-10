@@ -23,6 +23,24 @@ const val MAX_DEVICE_NAME_LEN: Int = 64
  */
 const val MAX_CLIPBOARD_BYTES: Int = 3800
 
+/** Maximum text typed by one `keyboard_text` frame, in JSON bytes. */
+const val MAX_KEYBOARD_BYTES: Int = 3800
+
+/** Maximum file name length accepted by the server. */
+const val MAX_FILE_NAME_LEN: Int = 128
+
+/** Maximum file size accepted by the server, bytes. */
+const val MAX_FILE_SIZE: Long = 100L * 1024 * 1024
+
+/** Raw bytes in one `file_chunk` before base64 encoding. */
+const val FILE_CHUNK_BYTES: Int = 2048
+
+/** Maximum length of the base64 `data` field of one `file_chunk`. */
+const val MAX_FILE_CHUNK_B64_LEN: Int = (FILE_CHUNK_BYTES + 2) / 3 * 4
+
+/** Raw bytes in one `file_send_chunk` that the PC pushes to the phone. */
+const val FILE_PUSH_CHUNK_BYTES: Int = 16 * 1024
+
 /** Bytes one code point takes inside a JSON string, escapes included. */
 private fun jsonLength(codePoint: Int): Int = when {
     codePoint == '"'.code || codePoint == '\\'.code ||
@@ -68,6 +86,32 @@ fun clipForClipboard(text: String): String {
     return out.toString()
 }
 
+/**
+ * Splits [text] into frames the server accepts, in order and on character
+ * boundaries, so long text can be typed with several `keyboard_text` commands.
+ */
+fun splitForKeyboard(text: String): List<String> {
+    if (text.isEmpty()) return emptyList()
+    val frames = mutableListOf<String>()
+    val out = StringBuilder()
+    var used = 0
+    var index = 0
+    while (index < text.length) {
+        val codePoint = text.codePointAt(index)
+        val cost = jsonLength(codePoint)
+        if (used + cost > MAX_KEYBOARD_BYTES && out.isNotEmpty()) {
+            frames += out.toString()
+            out.setLength(0)
+            used = 0
+        }
+        used += cost
+        out.appendCodePoint(codePoint)
+        index += Character.charCount(codePoint)
+    }
+    if (out.isNotEmpty()) frames += out.toString()
+    return frames
+}
+
 /** Commands sent by the client to the server. */
 sealed interface ClientCommand {
     /** `hello` authenticates the device. It never carries an `id`. */
@@ -108,6 +152,21 @@ sealed interface ClientCommand {
 
     /** Keeps the PC awake while `on`, or lets it sleep again. */
     data class KeepAwake(val on: Boolean) : ClientCommand
+
+    /** Types text into the window that has focus on the PC. */
+    data class KeyboardText(val text: String) : ClientCommand
+
+    /** Presses one key that does not produce text by itself. */
+    data class KeyboardKey(val key: SpecialKey) : ClientCommand
+
+    /** Starts an upload. The server opens it in its receive folder. */
+    data class FileBegin(val name: String, val size: Long) : ClientCommand
+
+    /** One base64 chunk of the file opened by [FileBegin]. */
+    data class FileChunk(val base64: String) : ClientCommand
+
+    /** Ends the upload; the server answers with [ServerMessage.FileSaved]. */
+    data object FileEnd : ClientCommand
 }
 
 enum class PowerAction(val wire: String) {
@@ -137,6 +196,23 @@ enum class MouseAction(val wire: String) {
     Up("up"),
 }
 
+/** Keys sent by [ClientCommand.KeyboardKey]. */
+enum class SpecialKey(val wire: String) {
+    Enter("enter"),
+    Backspace("backspace"),
+    Tab("tab"),
+    Escape("escape"),
+    Delete("delete"),
+    Up("up"),
+    Down("down"),
+    Left("left"),
+    Right("right"),
+    Home("home"),
+    End("end"),
+    PageUp("page_up"),
+    PageDown("page_down"),
+}
+
 /** Messages received from the server. */
 sealed interface ServerMessage {
     data class Welcome(val version: Int, val serverName: String, val os: String) : ServerMessage
@@ -145,6 +221,18 @@ sealed interface ServerMessage {
 
     /** Reply to [ClientCommand.ClipboardGet]; empty when there is no text. */
     data class Clipboard(val text: String) : ServerMessage
+
+    /** The received file is on disk at [path]. */
+    data class FileSaved(val name: String, val path: String) : ServerMessage
+
+    /** The PC started sending a file of [size] bytes called [name]. */
+    data class FileSendBegin(val name: String, val size: Long) : ServerMessage
+
+    /** One base64 chunk of the file started by [FileSendBegin]. */
+    data class FileSendChunk(val base64: String) : ServerMessage
+
+    /** The PC finished sending the file; the phone keeps what it received. */
+    data class FileSendEnd(val name: String) : ServerMessage
 
     data class Ack(val id: Long) : ServerMessage
 
@@ -260,6 +348,52 @@ fun encode(command: ClientCommand, id: Long? = null): String = buildJsonObject {
             put("on", command.on)
             putId(id)
         }
+
+        is ClientCommand.KeyboardText -> {
+            require(command.text.isNotEmpty()) { "keyboard text must not be empty" }
+            require(jsonEscapedLen(command.text) <= MAX_KEYBOARD_BYTES) {
+                "keyboard text must be at most $MAX_KEYBOARD_BYTES bytes"
+            }
+            put("t", "keyboard_text")
+            put("text", command.text)
+            putId(id)
+        }
+
+        is ClientCommand.KeyboardKey -> {
+            put("t", "keyboard_key")
+            put("key", command.key.wire)
+            putId(id)
+        }
+
+        is ClientCommand.FileBegin -> {
+            require(command.name.isNotEmpty()) { "file name must not be empty" }
+            require(command.name.length <= MAX_FILE_NAME_LEN) {
+                "file name must be at most $MAX_FILE_NAME_LEN characters"
+            }
+            require(command.name.none { it.isISOControl() || it == '/' || it == '\\' }) {
+                "file name must not contain control characters or path separators"
+            }
+            require(command.size in 0..MAX_FILE_SIZE) {
+                "file size must be within 0..$MAX_FILE_SIZE bytes"
+            }
+            put("t", "file_begin")
+            put("name", command.name)
+            put("size", command.size)
+            putId(id)
+        }
+
+        is ClientCommand.FileChunk -> {
+            require(command.base64.length <= MAX_FILE_CHUNK_B64_LEN) {
+                "file chunk must be at most $MAX_FILE_CHUNK_B64_LEN base64 characters"
+            }
+            put("t", "file_chunk")
+            put("data", command.base64)
+        }
+
+        ClientCommand.FileEnd -> {
+            put("t", "file_end")
+            putId(id)
+        }
     }
 }.toString()
 
@@ -315,6 +449,20 @@ fun parseServerMessage(text: String): ServerMessage {
 
         "clipboard" -> ServerMessage.Clipboard(text = root.requireString("text"))
 
+        "file_saved" -> ServerMessage.FileSaved(
+            name = root.requireString("name"),
+            path = root.requireString("path"),
+        )
+
+        "file_send_begin" -> ServerMessage.FileSendBegin(
+            name = root.requireString("name"),
+            size = root.requireLong("size", 0..MAX_FILE_SIZE),
+        )
+
+        "file_send_chunk" -> ServerMessage.FileSendChunk(base64 = root.requireString("data"))
+
+        "file_send_end" -> ServerMessage.FileSendEnd(name = root.requireString("name"))
+
         else -> ServerMessage.Unknown(type)
     }
 }
@@ -331,6 +479,15 @@ private fun JsonObject.requireString(key: String): String {
 
 private fun JsonObject.requireInt(key: String, range: IntRange? = null): Int {
     val value = primitive(key)?.takeIf { !it.isString }?.intOrNull
+        ?: throw ProtocolException("field '$key' must be an integer")
+    if (range != null && value !in range) {
+        throw ProtocolException("field '$key' must be within ${range.first}..${range.last}")
+    }
+    return value
+}
+
+private fun JsonObject.requireLong(key: String, range: LongRange? = null): Long {
+    val value = primitive(key)?.takeIf { !it.isString }?.longOrNull
         ?: throw ProtocolException("field '$key' must be an integer")
     if (range != null && value !in range) {
         throw ProtocolException("field '$key' must be within ${range.first}..${range.last}")

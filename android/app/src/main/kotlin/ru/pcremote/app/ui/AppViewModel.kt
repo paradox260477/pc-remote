@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -19,13 +20,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ru.pcremote.app.data.ConnectionSettings
 import ru.pcremote.app.data.DataStoreSettingsRepository
+import ru.pcremote.app.data.DownloadsFileSink
+import ru.pcremote.app.data.IncomingFileSink
+import ru.pcremote.app.data.IncomingFileWriter
+import ru.pcremote.app.data.SavedFile
 import ru.pcremote.app.data.SettingsRepository
 import ru.pcremote.app.net.ClientCommand
 import ru.pcremote.app.net.ConnectionConfig
 import ru.pcremote.app.net.ConnectionState
+import ru.pcremote.app.net.FILE_CHUNK_BYTES
 import ru.pcremote.app.net.MAX_DEVICE_NAME_LEN
+import ru.pcremote.app.net.MAX_FILE_NAME_LEN
+import ru.pcremote.app.net.MAX_FILE_SIZE
 import ru.pcremote.app.net.MediaKey
 import ru.pcremote.app.net.MouseAction
 import ru.pcremote.app.net.MouseButton
@@ -34,10 +43,16 @@ import ru.pcremote.app.net.PowerAction
 import ru.pcremote.app.net.ReconnectBackoff
 import ru.pcremote.app.net.RemoteClient
 import ru.pcremote.app.net.ServerMessage
+import ru.pcremote.app.net.SpecialKey
 import ru.pcremote.app.net.buildWebSocketUrl
 import ru.pcremote.app.net.clipForClipboard
 import ru.pcremote.app.net.isFingerprint
 import ru.pcremote.app.net.normalizeFingerprint
+import ru.pcremote.app.net.splitForKeyboard
+import java.io.InputStream
+import java.util.Base64
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.isActive
 
 data class UiState(
     val loaded: Boolean = false,
@@ -53,7 +68,18 @@ data class UiState(
     val autoStarting: Boolean = false,
     /** Non-null while a saved pairing is retried automatically after a drop. */
     val reconnecting: ReconnectState? = null,
+    /** Upload in progress; `null` when the phone is not sending a file. */
+    val transfer: FileTransfer? = null,
+    /** Path of the file the PC saved last, as reported by the server. */
+    val lastSaved: String? = null,
+    /** File the PC is sending to this phone; `null` when none is coming. */
+    val incoming: FileTransfer? = null,
+    /** Where the last file from the PC was saved on the phone. */
+    val lastReceived: SavedFile? = null,
 )
+
+/** Progress of one file, in either direction. */
+data class FileTransfer(val name: String, val sent: Long, val total: Long)
 
 /** Automatic retry of a persisted pairing: which attempt is in flight. */
 data class ReconnectState(val attempt: Int)
@@ -70,6 +96,15 @@ sealed interface UiEvent {
     data object NotConnected : UiEvent
 
     data class ServerError(val code: String, val message: String) : UiEvent
+
+    data object FileTooLarge : UiEvent
+
+    data object FileReadFailed : UiEvent
+
+    data class FileSaved(val path: String) : UiEvent
+
+    /** The PC sent a file and it is now on the phone. */
+    data class FileReceived(val name: String, val location: String) : UiEvent
 }
 
 /**
@@ -79,6 +114,8 @@ sealed interface UiEvent {
 class AppViewModel(
     private val settingsRepository: SettingsRepository,
     private val remote: RemoteClient = RemoteClient(),
+    /** Where files from the PC land; `null` when the phone cannot save them. */
+    private val incomingFiles: IncomingFileSink? = null,
 ) : ViewModel() {
 
     private val _ui = MutableStateFlow(UiState())
@@ -107,6 +144,10 @@ class AppViewModel(
     private var pendingPairing: ConnectionSettings? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
+
+    /** Chunks of the file the PC is sending, and the task that writes them. */
+    private var incomingChunks: Channel<ByteArray>? = null
+    private var incomingJob: Job? = null
     private val backoff = ReconnectBackoff()
 
     /** Everything a reconnect needs; the token comes from the saved pairing. */
@@ -255,6 +296,7 @@ class AppViewModel(
     fun disconnect() {
         lastSentVolume = null
         pendingPairing = null
+        cancelIncoming()
         stopSession()
         remote.disconnect()
     }
@@ -299,6 +341,8 @@ class AppViewModel(
      * a visible error the user has to resolve.
      */
     private fun onFailure(connection: ConnectionState.Failed) {
+        // A dropped link cannot finish an incoming file.
+        cancelIncoming()
         val retry = session != null && backoff.shouldRetry(connection.reason)
         if (retry) {
             reconnectAttempt += 1
@@ -383,6 +427,208 @@ class AppViewModel(
         }
     }
 
+    /**
+     * Types [text] on the PC. Long text is split into frames the server
+     * accepts, in order.
+     */
+    fun sendText(text: String) {
+        if (text.isEmpty()) return
+        var sent = false
+        for (frame in splitForKeyboard(text)) {
+            if (remote.send(ClientCommand.KeyboardText(frame)) != null) {
+                sent = true
+            }
+        }
+        if (!sent) {
+            _events.tryEmit(UiEvent.NotConnected)
+        }
+    }
+
+    fun pressKey(key: SpecialKey) {
+        if (remote.send(ClientCommand.KeyboardKey(key)) == null) {
+            _events.tryEmit(UiEvent.NotConnected)
+        }
+    }
+
+    /**
+     * Sends one file to the PC. The stream is read in chunks on an IO thread;
+     * [size] is the byte count from the picker, or -1 when it is unknown.
+     */
+    fun sendFile(name: String, size: Long, open: () -> InputStream) {
+        if (_ui.value.transfer != null) return
+        if (size > MAX_FILE_SIZE) {
+            _events.tryEmit(UiEvent.FileTooLarge)
+            return
+        }
+        val safeName = safeFileName(name)
+        viewModelScope.launch {
+            _ui.update { it.copy(transfer = FileTransfer(safeName, 0, size.coerceAtLeast(0))) }
+            try {
+                upload(safeName, size, open)
+            } catch (_: Exception) {
+                _events.tryEmit(UiEvent.FileReadFailed)
+            } finally {
+                _ui.update { it.copy(transfer = null) }
+            }
+        }
+    }
+
+    private suspend fun upload(name: String, size: Long, open: () -> InputStream) {
+        val input = withContext(Dispatchers.IO) { open() }
+        input.use { stream ->
+            if (size >= 0) {
+                if (!beginUpload(name, size)) return
+                copyChunks(stream)
+            } else {
+                // Without a size the whole file has to be measured first.
+                val bytes = withContext(Dispatchers.IO) { stream.readBytes() }
+                if (bytes.size > MAX_FILE_SIZE) {
+                    _events.tryEmit(UiEvent.FileTooLarge)
+                    return
+                }
+                if (!beginUpload(name, bytes.size.toLong())) return
+                var offset = 0
+                while (offset < bytes.size) {
+                    val end = minOf(offset + FILE_CHUNK_BYTES, bytes.size)
+                    if (!sendChunk(bytes, offset, end)) return
+                    offset = end
+                }
+                reportProgress(bytes.size.toLong())
+            }
+            if (remote.send(ClientCommand.FileEnd) == null) {
+                _events.tryEmit(UiEvent.NotConnected)
+            }
+        }
+    }
+
+    private fun beginUpload(name: String, size: Long): Boolean {
+        if (remote.send(ClientCommand.FileBegin(name, size)) != null) return true
+        _events.tryEmit(UiEvent.NotConnected)
+        return false
+    }
+
+    private suspend fun copyChunks(input: InputStream) {
+        val buffer = ByteArray(FILE_CHUNK_BYTES)
+        var sent = 0L
+        var frames = 0
+        while (coroutineContext.isActive) {
+            val read = withContext(Dispatchers.IO) { input.read(buffer) }
+            if (read <= 0) break
+            if (!sendChunk(buffer, 0, read)) return
+            sent += read
+            if (++frames % PROGRESS_EVERY == 0) reportProgress(sent)
+            // Stay under the server's chunk budget; a burst would drop bytes
+            // and leave the file incomplete.
+            delay(CHUNK_DELAY_MS)
+        }
+        reportProgress(sent)
+    }
+
+    private fun sendChunk(bytes: ByteArray, from: Int, until: Int): Boolean {
+        val part = if (from == 0 && until == bytes.size) bytes else bytes.copyOfRange(from, until)
+        val frame = Base64.getEncoder().encodeToString(part)
+        if (remote.sendChunk(frame)) return true
+        _events.tryEmit(UiEvent.NotConnected)
+        return false
+    }
+
+    private fun reportProgress(sent: Long) {
+        _ui.update { it.copy(transfer = it.transfer?.copy(sent = sent)) }
+    }
+
+    /** Keeps the name to one safe component the server will accept. */
+    private fun safeFileName(name: String): String {
+        val base = name.substringAfterLast('/').substringAfterLast('\\')
+        val cleaned = base
+            .map { c -> if (c.isISOControl() || c in "<>:\"|?*") '_' else c }
+            .joinToString("")
+            .trim()
+            .trimEnd('.')
+            .take(MAX_FILE_NAME_LEN)
+        return cleaned.ifEmpty { "file" }
+    }
+
+    /**
+     * The PC started sending a file. Chunks follow in order and are written to
+     * Downloads by one task, so a fast link cannot mix the bytes up.
+     */
+    private fun startIncoming(name: String, size: Long) {
+        val sink = incomingFiles
+        if (sink == null) {
+            _events.tryEmit(UiEvent.ServerError("not_supported", "phone cannot save files"))
+            return
+        }
+        cancelIncoming()
+        val safeName = safeFileName(name)
+        val chunks = Channel<ByteArray>(Channel.UNLIMITED)
+        incomingChunks = chunks
+        _ui.update { it.copy(incoming = FileTransfer(safeName, 0, size)) }
+        incomingJob = viewModelScope.launch(Dispatchers.IO) {
+            var writer: IncomingFileWriter? = null
+            try {
+                val target = sink.create(safeName)
+                writer = target
+                var received = 0L
+                for (bytes in chunks) {
+                    target.write(bytes, bytes.size)
+                    received += bytes.size
+                    _ui.update { it.copy(incoming = it.incoming?.copy(sent = received)) }
+                }
+                // A short file is not a file: the PC dropped the link or the
+                // file changed, so keep nothing and tell the user.
+                if (received != size) {
+                    error("received $received of $size bytes")
+                }
+                val saved = target.finish()
+                writer = null
+                _ui.update { it.copy(incoming = null, lastReceived = saved) }
+                _events.tryEmit(UiEvent.FileReceived(safeName, saved.location))
+            } catch (err: Exception) {
+                // A failed or replaced transfer must not touch the state of the
+                // file that is arriving now, and its chunks must stop piling up
+                // in a channel that nobody reads.
+                if (incomingChunks === chunks) {
+                    incomingChunks = null
+                    incomingJob = null
+                    _ui.update { it.copy(incoming = null) }
+                    _events.tryEmit(
+                        UiEvent.ServerError("internal", err.message ?: "file write failed"),
+                    )
+                }
+            } finally {
+                writer?.discard()
+            }
+        }
+    }
+
+    private fun onIncomingChunk(base64: String) {
+        val chunks = incomingChunks ?: return
+        val bytes = try {
+            Base64.getDecoder().decode(base64)
+        } catch (_: IllegalArgumentException) {
+            return
+        }
+        chunks.trySend(bytes)
+    }
+
+    /** Ends the receive loop; the writer flushes and publishes the file. */
+    private fun endIncoming() {
+        incomingChunks?.close()
+        incomingChunks = null
+        incomingJob = null
+    }
+
+    /** Stops a transfer that will never finish and removes its partial file. */
+    private fun cancelIncoming() {
+        incomingChunks?.close()
+        incomingChunks = null
+        incomingJob?.cancel()
+        incomingJob = null
+        if (_ui.value.incoming != null) {
+            _ui.update { it.copy(incoming = null) }
+        }
+    }
+
     fun setKeepAwake(on: Boolean) {
         _ui.update { it.copy(keepAwake = on) }
         if (remote.send(ClientCommand.KeepAwake(on)) == null) {
@@ -448,6 +694,17 @@ class AppViewModel(
 
             is ServerMessage.Clipboard -> _ui.update { it.copy(clipboard = message.text) }
 
+            is ServerMessage.FileSaved -> {
+                _ui.update { it.copy(lastSaved = message.path) }
+                _events.tryEmit(UiEvent.FileSaved(message.path))
+            }
+
+            is ServerMessage.FileSendBegin -> startIncoming(message.name, message.size)
+
+            is ServerMessage.FileSendChunk -> onIncomingChunk(message.base64)
+
+            is ServerMessage.FileSendEnd -> endIncoming()
+
             is ServerMessage.Error -> _events.tryEmit(
                 UiEvent.ServerError(message.code, message.message),
             )
@@ -480,12 +737,19 @@ class AppViewModel(
         /** Delay after which a server echo may move the slider again. */
         private const val VOLUME_ECHO_WINDOW_MS = 500L
 
+        /** Pause between chunks: about 250 per second, under the server cap. */
+        private const val CHUNK_DELAY_MS = 4L
+
+        /** Chunks between progress updates: 32 KiB. */
+        private const val PROGRESS_EVERY = 16
+
         fun factory(context: Context): ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 val appContext = context.applicationContext
                 AppViewModel(
                     settingsRepository = DataStoreSettingsRepository(appContext),
                     remote = RemoteClient(),
+                    incomingFiles = DownloadsFileSink(appContext),
                 )
             }
         }

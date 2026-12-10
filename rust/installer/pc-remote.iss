@@ -6,7 +6,7 @@
 #define ServerPort "47800"
 ; Installer builds get their own version; the application version still comes
 ; from the exe below. Bump this for packaging-only changes.
-#define InstallerVersion "0.1.0.1"
+#define InstallerVersion "0.3.0.1"
 
 ; Default to the normal release output. A staged build can override this with
 ; ISCC /DServerExeDir=..\path\to\release without editing the script.

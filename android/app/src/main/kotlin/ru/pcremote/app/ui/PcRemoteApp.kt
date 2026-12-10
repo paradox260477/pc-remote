@@ -77,6 +77,9 @@ fun PcRemoteApp(viewModel: AppViewModel) {
                     onClipboardSend = viewModel::sendClipboard,
                     onClipboardRequest = viewModel::requestClipboard,
                     onKeepAwake = viewModel::setKeepAwake,
+                    onKeyboardText = viewModel::sendText,
+                    onKeyboardKey = viewModel::pressKey,
+                    onSendFile = viewModel::sendFile,
                 )
 
                 else -> ConnectScreen(
@@ -155,6 +158,14 @@ private fun UiEvent.text(context: Context): String = when (this) {
         message,
         code,
     )
+
+    UiEvent.FileTooLarge -> context.getString(R.string.error_file_too_large)
+
+    UiEvent.FileReadFailed -> context.getString(R.string.error_file_read)
+
+    is UiEvent.FileSaved -> context.getString(R.string.file_saved, path)
+
+    is UiEvent.FileReceived -> context.getString(R.string.file_received, location)
 }
 
 /** Human-readable text for a failed connection. */

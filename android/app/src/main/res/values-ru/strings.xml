@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">PC Remote</string>
 
     <string name="loading">Загрузка…</string>
@@ -27,12 +27,18 @@
     <string name="close">Закрыть</string>
 
     <string name="control_title_fallback">ПК</string>
+    <string name="connected_status">Подключено</string>
+    <string name="connected_status_with">Подключено · %1$s</string>
     <string name="tab_controls">Управление</string>
     <string name="tab_touchpad">Тачпад</string>
+    <string name="tab_keyboard">Клавиатура</string>
+    <string name="tab_files">Файлы</string>
     <string name="refresh">Обновить</string>
     <string name="disconnect">Отключиться</string>
     <string name="volume_title">Громкость</string>
     <string name="volume_percent">%1$d%%</string>
+    <string name="volume_down">Тише</string>
+    <string name="volume_up">Громче</string>
     <string name="mute">Выключить звук</string>
     <string name="unmute">Включить звук</string>
     <string name="muted_state">Звук выключен</string>
@@ -60,16 +66,49 @@
     <string name="cancel">Отмена</string>
     <string name="power_hint">Спящий режим, перезагрузка и выключение требуют подтверждения.</string>
 
-    <string name="touchpad_help">Один палец — курсор\nКороткое касание — клик\nЗажать и вести — перетаскивание\nДва пальца — прокрутка\nКасание двумя пальцами — правый клик</string>
-    <string name="mouse_left">ЛКМ</string>
-    <string name="mouse_right">ПКМ</string>
-    <string name="mouse_middle">СКМ</string>
+    <string name="keyboard_text_label">Текст</string>
+    <string name="keyboard_hint">ПК введёт его в окно, которое сейчас в фокусе.</string>
+    <string name="keyboard_send">Ввести на ПК</string>
+    <string name="keyboard_keys_title">Клавиши</string>
+    <string name="key_enter">Enter</string>
+    <string name="key_backspace">Back</string>
+    <string name="key_tab">Tab</string>
+    <string name="key_escape">Esc</string>
+    <string name="key_delete">Del</string>
+    <string name="key_home">Home</string>
+    <string name="key_end">End</string>
+    <string name="key_page_up">PgUp</string>
+    <string name="key_page_down">PgDn</string>
+
+    <string name="file_title">Отправка файлов</string>
+    <string name="file_send">Выбрать файл</string>
+    <string name="file_sending">Отправка «%1$s»…</string>
+    <string name="file_saved">Сохранено на ПК: %1$s</string>
+    <string name="file_hint">Файлы попадают в папку «PC Remote» в «Загрузках» на ПК. Файлы с ПК сохраняются в «Загрузки/PC Remote» на телефоне.</string>
+    <string name="file_incoming">Получаю «%1$s» с ПК…</string>
+    <string name="file_received">Получено с ПК: %1$s</string>
+    <string name="file_open">Открыть файл</string>
+    <string name="file_open_folder">Открыть папку</string>
+    <string name="file_send_to_pc">Отправить файл на ПК</string>
+    <string name="file_size_limit">до 100 МБ</string>
+    <string name="file_recent">Недавние</string>
+    <string name="file_sent_status">Отправлен</string>
+    <string name="file_received_status">Получен</string>
+    <string name="file_progress">%1$s из %2$s МБ · %3$d%%</string>
+    <string name="error_file_too_large">Файл больше 100 МБ.</string>
+    <string name="error_file_read">Не удалось прочитать файл.</string>
+
+    <string name="touchpad_speed">Скорость</string>
+    <string name="mouse_left">Левая</string>
+    <string name="mouse_right">Правая</string>
+    <string name="mouse_middle">Средняя</string>
 
     <string name="error_invalid_host">Укажите адрес ПК.</string>
     <string name="error_invalid_port">Порт должен быть от 1 до 65535.</string>
     <string name="error_network">Не удалось подключиться. Проверьте адрес и сеть.</string>
     <string name="error_unauthorized">Неверный токен.</string>
-    <string name="error_pairing_rejected">Код сопряжения неверный или истёк. Запустите сервер с --pair и отсканируйте свежий QR-код.</string>
+    <!-- The pair flag is a command-line flag, not a dash in prose. -->
+    <string name="error_pairing_rejected" tools:ignore="TypographyDashes">Код сопряжения неверный или истёк. Запустите сервер с --pair и отсканируйте свежий QR-код.</string>
     <string name="error_unsupported_version">Версия протокола не поддерживается.</string>
     <string name="error_rate_limited">Слишком много попыток. Подождите немного.</string>
     <string name="error_too_many_sessions">Достигнут лимит подключённых устройств.</string>

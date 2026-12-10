@@ -19,6 +19,7 @@ protocol.workspace = true
 platform.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender = "0.2"
@@ -43,6 +44,8 @@ native-windows-gui = { version = "1.0.13", default-features = false, features = 
     "animation-timer",
     "cursor",
     "notice",
+    "file-dialog",
+    "progress-bar",
 ] }
 mdns-sd = { version = "0.22", default-features = false }
 winreg = "0.56"
@@ -63,6 +66,7 @@ windows = { version = "0.61.3", features = [
 ] }
 
 [dev-dependencies]
+base64.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-tungstenite.workspace = true
 futures-util.workspace = true

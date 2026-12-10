@@ -33,6 +33,27 @@ pub const MAX_DEVICE_ID_LEN: usize = 64;
 /// leaves room for the envelope of a `clipboard_set` frame.
 pub const MAX_CLIPBOARD_BYTES: usize = 3800;
 
+/// Maximum size of text typed by one `keyboard_text` frame, in bytes of the
+/// serialized JSON string. The client splits longer text into several frames.
+pub const MAX_KEYBOARD_BYTES: usize = 3800;
+
+/// Maximum length of a received file name, characters.
+pub const MAX_FILE_NAME_LEN: usize = 128;
+
+/// Maximum size of a file accepted from a phone, bytes.
+pub const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
+
+/// Raw bytes carried by one `file_chunk` after base64 decoding.
+pub const FILE_CHUNK_BYTES: usize = 2048;
+
+/// Maximum length of the base64 `data` field of one `file_chunk`.
+pub const MAX_FILE_CHUNK_B64_LEN: usize = FILE_CHUNK_BYTES.div_ceil(3) * 4;
+
+/// Raw bytes carried by one `file_send_chunk` that the PC pushes to the phone.
+/// Larger than the upload chunk: the PC writes frames, and the phone only
+/// reads them, so a bigger frame is safe and faster.
+pub const FILE_PUSH_CHUNK_BYTES: usize = 16 * 1024;
+
 /// Bytes one character takes inside a JSON string, escapes included.
 fn json_len(c: char) -> usize {
     match c {
@@ -166,6 +187,34 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u32>,
     },
+    /// Types text into the window that has the keyboard focus.
+    KeyboardText {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+    /// Presses one key that does not produce text by itself.
+    KeyboardKey {
+        key: SpecialKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+    /// Starts an upload. The server opens `<download dir>/<name>`.
+    FileBegin {
+        name: String,
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
+    /// One base64 chunk of the file opened by the last `file_begin`.
+    FileChunk {
+        data: String,
+    },
+    /// Ends the upload and reports where the file was saved.
+    FileEnd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+    },
 }
 
 impl ClientMsg {
@@ -180,6 +229,13 @@ impl ClientMsg {
             self,
             ClientMsg::MouseMove { .. } | ClientMsg::MouseScroll { .. }
         )
+    }
+
+    /// Whether the message is a high-rate file chunk that is never acked.
+    /// Chunks have their own rate budget so a transfer cannot be starved by
+    /// commands, and so the 20/s command budget does not stall it.
+    pub fn is_bulk(&self) -> bool {
+        matches!(self, ClientMsg::FileChunk { .. })
     }
 
     /// Validates protocol version and field ranges.
@@ -230,6 +286,29 @@ impl ClientMsg {
                     return Err(ValidationError::ClipboardTooLong);
                 }
             }
+            ClientMsg::KeyboardText { text, .. } => {
+                if text.is_empty() || json_escaped_len(text) > MAX_KEYBOARD_BYTES {
+                    return Err(ValidationError::KeyboardTextInvalid);
+                }
+            }
+            ClientMsg::FileBegin { name, size, .. } => {
+                if name.is_empty()
+                    || name.chars().count() > MAX_FILE_NAME_LEN
+                    || name
+                        .chars()
+                        .any(|c| c.is_control() || c == '/' || c == '\\')
+                {
+                    return Err(ValidationError::InvalidFileName);
+                }
+                if *size > MAX_FILE_SIZE {
+                    return Err(ValidationError::FileTooLarge(*size));
+                }
+            }
+            ClientMsg::FileChunk { data } => {
+                if data.len() > MAX_FILE_CHUNK_B64_LEN {
+                    return Err(ValidationError::FileChunkTooLarge);
+                }
+            }
             _ => {}
         }
 
@@ -257,6 +336,24 @@ pub enum ServerMsg {
     /// plain text.
     Clipboard {
         text: String,
+    },
+    /// Reply to `file_end`: where the received file was written.
+    FileSaved {
+        name: String,
+        path: String,
+    },
+    /// Starts a file the PC sends to the phone.
+    FileSendBegin {
+        name: String,
+        size: u64,
+    },
+    /// One base64 chunk of the file started by `file_send_begin`.
+    FileSendChunk {
+        data: String,
+    },
+    /// Ends the pushed file; the phone keeps what it received.
+    FileSendEnd {
+        name: String,
     },
     Ack {
         id: u32,
@@ -306,6 +403,25 @@ pub enum MediaKey {
     Next,
     Prev,
     Stop,
+}
+
+/// Keys sent by `keyboard_key`. Text goes through `keyboard_text` instead.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecialKey {
+    Enter,
+    Backspace,
+    Tab,
+    Escape,
+    Delete,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
 }
 
 /// Mouse button identifiers.
@@ -393,6 +509,11 @@ pub fn parse_client_msg(text: &str) -> Result<ClientMsg, ParseError> {
         "clipboard_set" => from_str(text),
         "media_key" => from_str(text),
         "keep_awake" => from_str(text),
+        "keyboard_text" => from_str(text),
+        "keyboard_key" => from_str(text),
+        "file_begin" => from_str(text),
+        "file_chunk" => from_str(text),
+        "file_end" => from_str(text),
         other => Err(ParseError::UnknownType(other.to_owned())),
     }
 }
@@ -416,6 +537,14 @@ pub enum ValidationError {
     MouseDeltaOutOfRange,
     #[error("clipboard text is longer than {MAX_CLIPBOARD_BYTES} bytes")]
     ClipboardTooLong,
+    #[error("keyboard text is empty or longer than {MAX_KEYBOARD_BYTES} bytes")]
+    KeyboardTextInvalid,
+    #[error("file name is empty, has control characters, separators, or is longer than {MAX_FILE_NAME_LEN} characters")]
+    InvalidFileName,
+    #[error("file size {0} exceeds {MAX_FILE_SIZE} bytes")]
+    FileTooLarge(u64),
+    #[error("file chunk is longer than {MAX_FILE_CHUNK_B64_LEN} base64 bytes")]
+    FileChunkTooLarge,
 }
 
 #[cfg(test)]
@@ -598,6 +727,23 @@ mod tests {
                 on: true,
                 id: Some(10),
             },
+            ClientMsg::KeyboardText {
+                text: "hello".into(),
+                id: Some(11),
+            },
+            ClientMsg::KeyboardKey {
+                key: SpecialKey::Enter,
+                id: None,
+            },
+            ClientMsg::FileBegin {
+                name: "photo.jpg".into(),
+                size: 4096,
+                id: Some(12),
+            },
+            ClientMsg::FileChunk {
+                data: "AAEC".into(),
+            },
+            ClientMsg::FileEnd { id: Some(13) },
         ];
         for msg in messages {
             assert_eq!(roundtrip(&msg), msg);
@@ -622,6 +768,20 @@ mod tests {
             },
             ServerMsg::Clipboard {
                 text: "clip".into(),
+            },
+            ServerMsg::FileSaved {
+                name: "photo.jpg".into(),
+                path: "C:\\Users\\me\\Downloads\\PC Remote\\photo.jpg".into(),
+            },
+            ServerMsg::FileSendBegin {
+                name: "report.pdf".into(),
+                size: 4096,
+            },
+            ServerMsg::FileSendChunk {
+                data: "AAEC".into(),
+            },
+            ServerMsg::FileSendEnd {
+                name: "report.pdf".into(),
             },
             ServerMsg::Ack { id: 42 },
             ServerMsg::Error {
@@ -694,6 +854,14 @@ mod tests {
             json!("middle")
         );
         assert_eq!(serde_json::to_value(Action::Click).unwrap(), json!("click"));
+        assert_eq!(
+            serde_json::to_value(SpecialKey::PageDown).unwrap(),
+            json!("page_down")
+        );
+        assert_eq!(
+            serde_json::to_value(SpecialKey::Backspace).unwrap(),
+            json!("backspace")
+        );
     }
 
     #[test]
@@ -759,6 +927,72 @@ mod tests {
             .validate(),
             Ok(())
         );
+    }
+
+    #[test]
+    fn keyboard_and_file_validation() {
+        let text = |text: &str| ClientMsg::KeyboardText {
+            text: text.to_owned(),
+            id: None,
+        };
+        assert_eq!(text("привет").validate(), Ok(()));
+        assert_eq!(
+            text("").validate(),
+            Err(ValidationError::KeyboardTextInvalid)
+        );
+        assert_eq!(
+            text(&"x".repeat(MAX_KEYBOARD_BYTES + 1)).validate(),
+            Err(ValidationError::KeyboardTextInvalid)
+        );
+
+        let begin = |name: &str, size: u64| ClientMsg::FileBegin {
+            name: name.to_owned(),
+            size,
+            id: None,
+        };
+        assert_eq!(begin("photo.jpg", MAX_FILE_SIZE).validate(), Ok(()));
+        assert_eq!(
+            begin("../secret.txt", 1).validate(),
+            Err(ValidationError::InvalidFileName)
+        );
+        assert_eq!(
+            begin("dir\\file.txt", 1).validate(),
+            Err(ValidationError::InvalidFileName)
+        );
+        assert_eq!(
+            begin("", 1).validate(),
+            Err(ValidationError::InvalidFileName)
+        );
+        assert_eq!(
+            begin(&"a".repeat(MAX_FILE_NAME_LEN + 1), 1).validate(),
+            Err(ValidationError::InvalidFileName)
+        );
+        assert_eq!(
+            begin("big.bin", MAX_FILE_SIZE + 1).validate(),
+            Err(ValidationError::FileTooLarge(MAX_FILE_SIZE + 1))
+        );
+
+        let chunk = |len: usize| ClientMsg::FileChunk {
+            data: "A".repeat(len),
+        };
+        assert_eq!(chunk(MAX_FILE_CHUNK_B64_LEN).validate(), Ok(()));
+        assert_eq!(
+            chunk(MAX_FILE_CHUNK_B64_LEN + 1).validate(),
+            Err(ValidationError::FileChunkTooLarge)
+        );
+    }
+
+    #[test]
+    fn file_chunks_bypass_the_command_budget() {
+        assert!(ClientMsg::FileChunk {
+            data: String::new()
+        }
+        .is_bulk());
+        assert!(!ClientMsg::KeyboardText {
+            text: "x".into(),
+            id: None
+        }
+        .is_bulk());
     }
 
     #[test]

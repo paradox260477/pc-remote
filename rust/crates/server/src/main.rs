@@ -231,14 +231,18 @@ async fn run(
 
     // The tray owns pairing: the window can open a fresh code at any moment and
     // asks the server to shut down when the user picks "Выход".
+    // Received files are announced by the tray window; headless runs skip it.
+    let (alert_tx, alert_rx) = std::sync::mpsc::channel();
     let quit = if args.no_tray {
         None
     } else {
+        state.set_file_alerts(alert_tx);
         tray::spawn(
             Arc::clone(&state),
             host,
             tls.fingerprint.clone(),
             instance.take_show(),
+            alert_rx,
         )
     };
     if quit.is_some() {

@@ -518,6 +518,12 @@ fn print_message(msg: &ServerMsg) {
         } => println!("welcome ver={ver} server={server_name} os={os}"),
         ServerMsg::Paired { .. } => println!("paired"),
         ServerMsg::Clipboard { text } => println!("clipboard {text:?}"),
+        ServerMsg::FileSaved { name, path } => println!("file saved name={name} path={path}"),
+        ServerMsg::FileSendBegin { name, size } => {
+            println!("file send begin name={name} size={size}")
+        }
+        ServerMsg::FileSendChunk { data } => println!("file send chunk {}", data.len()),
+        ServerMsg::FileSendEnd { name } => println!("file send end name={name}"),
     }
 }
 

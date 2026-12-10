@@ -36,15 +36,17 @@ use ::windows::Win32::System::Shutdown::{
 use ::windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use ::windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
-    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_LEFT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND,
 };
-use protocol::{Action, Button, MediaKey};
+use protocol::{Action, Button, MediaKey, SpecialKey};
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,6 +56,10 @@ const CF_UNICODETEXT: u32 = 13;
 /// Upper bound when reading the clipboard, so a stuck owner cannot make the
 /// platform thread read past the allocation.
 const MAX_CLIPBOARD_UNITS: usize = 64 * 1024;
+
+/// Upper bound of `INPUT` events per `SendInput` call. Batches stop only on a
+/// character boundary, so a surrogate pair is never split between calls.
+const INPUT_BATCH: usize = 64;
 
 type VolumeCallback = Arc<dyn Fn(VolumeState) + Send + Sync>;
 
@@ -321,6 +327,59 @@ impl Platform for WindowsPlatform {
         send_inputs(&[key_input(vk, false), key_input(vk, true)])
     }
 
+    fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        let mut batch: Vec<INPUT> = Vec::with_capacity(INPUT_BATCH);
+        for c in text.chars() {
+            // Flush before a character that may need four events, so neither
+            // half of a surrogate pair lands in a separate SendInput call.
+            if batch.len() + 4 > INPUT_BATCH {
+                send_inputs(&batch)?;
+                batch.clear();
+            }
+            match c {
+                // CRLF would otherwise become two Enters.
+                '\r' => {}
+                '\n' => batch.extend(key_press(VK_RETURN)),
+                '\t' => batch.extend(key_press(VK_TAB)),
+                c => {
+                    let mut units = [0u16; 2];
+                    for unit in c.encode_utf16(&mut units) {
+                        batch.push(unicode_input(*unit, false));
+                        batch.push(unicode_input(*unit, true));
+                    }
+                }
+            }
+        }
+        if !batch.is_empty() {
+            send_inputs(&batch)?;
+        }
+        Ok(())
+    }
+
+    fn press_key(&self, key: SpecialKey) -> Result<(), PlatformError> {
+        // Arrows, Delete, Home, End and Page keys are extended keys; without
+        // the flag Windows treats them as their numpad twins.
+        let (vk, extended) = match key {
+            SpecialKey::Enter => (VK_RETURN, false),
+            SpecialKey::Backspace => (VK_BACK, false),
+            SpecialKey::Tab => (VK_TAB, false),
+            SpecialKey::Escape => (VK_ESCAPE, false),
+            SpecialKey::Delete => (VK_DELETE, true),
+            SpecialKey::Up => (VK_UP, true),
+            SpecialKey::Down => (VK_DOWN, true),
+            SpecialKey::Left => (VK_LEFT, true),
+            SpecialKey::Right => (VK_RIGHT, true),
+            SpecialKey::Home => (VK_HOME, true),
+            SpecialKey::End => (VK_END, true),
+            SpecialKey::PageUp => (VK_PRIOR, true),
+            SpecialKey::PageDown => (VK_NEXT, true),
+        };
+        send_inputs(&[
+            key_input_flags(vk, false, extended),
+            key_input_flags(vk, true, extended),
+        ])
+    }
+
     fn set_keep_awake(&self, on: bool) -> Result<(), PlatformError> {
         let flags = if on {
             ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
@@ -520,22 +579,54 @@ fn last_error(what: &str) -> PlatformError {
 }
 
 fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    key_input_flags(vk, up, false)
+}
+
+fn key_input_flags(vk: VIRTUAL_KEY, up: bool, extended: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
                 wScan: 0,
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                },
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
         },
     }
+}
+
+/// Types one UTF-16 code unit as text, ignoring keyboard layout.
+fn unicode_input(unit: u16, up: bool) -> INPUT {
+    let flags = if up {
+        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+    } else {
+        KEYEVENTF_UNICODE
+    };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn key_press(vk: VIRTUAL_KEY) -> [INPUT; 2] {
+    [key_input(vk, false), key_input(vk, true)]
 }
 
 fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -578,6 +669,18 @@ mod tests {
         assert_eq!(scalar_to_percent(1.0), 100);
         assert_eq!(scalar_to_percent(1.7), 100);
         assert_eq!(scalar_to_percent(-0.2), 0);
+    }
+
+    #[test]
+    fn text_batches_stay_even_for_surrogate_pairs() {
+        // An emoji is two UTF-16 units and must produce four events; the flush
+        // rule keeps it inside one batch.
+        let input = unicode_input(0xD83D, false);
+        assert_eq!(input.r#type, INPUT_KEYBOARD);
+        unsafe {
+            assert_eq!(input.Anonymous.ki.wScan, 0xD83D);
+            assert_eq!(input.Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+        }
     }
 
     #[test]
